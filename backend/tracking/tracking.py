@@ -34,7 +34,7 @@ class Tracking_algorithms():
           'minimum_iou_threshold':0.1,
           'high_conf_det_threshold':0.6
           }
-      
+
       self.BoTSORTTracker_config = {
         "lost_track_buffer": 30,
         "frame_rate": 30.0,
@@ -107,7 +107,7 @@ class Tracking_algorithms():
         TrackerAlg.SORTTracker:     self.SORTTracker_config,
     }
     return mapping[alg]
-  
+
   def update_config(self, tracker_name: str, new_params: dict):
     alg = TrackerAlg(tracker_name)
     config = self.get_config(alg)
@@ -122,11 +122,51 @@ class Tracking_algorithms():
 
     with self._lock:
         config.update(new_params)
-        old_tracker = getattr(self, alg.name)   # nazwy enuma = nazwy atrybutów
-        setattr(self, alg.name, new_tracker)
-        if self.loaded_tracker is old_tracker:  # podmień też aktywny
-            self.loaded_tracker = new_tracker
+        self._replace_tracker(alg, new_tracker)
     return True
+
+  def _replace_tracker(self, alg: TrackerAlg, new_tracker):
+    """Podmienia instancję trackera (także aktywną). Wywoływać pod self._lock."""
+    old_tracker = getattr(self, alg.name)   # nazwy enuma = nazwy atrybutów
+    setattr(self, alg.name, new_tracker)
+    if self.loaded_tracker is old_tracker:
+        self.loaded_tracker = new_tracker
+
+  def set_frame_rate(self, fps: float):
+    """
+    Ustawia frame_rate wszystkich trackerów na fps źródła.
+    frame_rate skaluje lost_track_buffer (bufor liczony jest dla 30 fps),
+    więc bez tego czas \"pamiętania\" zgubionego obiektu zależy od źródła.
+    Trackery są budowane od nowa, więc ich stan jest czyszczony.
+    """
+    try:
+        fps = float(fps)
+    except (TypeError, ValueError):
+        return
+    if not (1.0 <= fps <= 240.0):
+        print(f"[TRACKING] nieprawidłowe fps={fps}, bez zmian")
+        return
+
+    with self._lock:
+        for alg in TrackerAlg:
+            config = self.get_config(alg)
+            if config.get("frame_rate") == fps:
+                continue
+            try:
+                new_tracker = self._TRACKER_CLASSES[alg](**{**config, "frame_rate": fps})
+            except Exception as exc:
+                print(f"[TRACKING] nie udało się ustawić fps dla {alg.value}: {exc}")
+                continue
+            config["frame_rate"] = fps
+            self._replace_tracker(alg, new_tracker)
+    print(f"[TRACKING] frame_rate trackerów = {fps}")
+
+  def reset(self):
+    """Czyści stan wszystkich trackerów (ślady, liczniki ID). Aktywny tracker zostaje wybrany."""
+    with self._lock:
+        for alg in TrackerAlg:
+            getattr(self, alg.name).reset()
+    print("[TRACKING] zresetowano stan trackerów")
 
   def set_track_alg(self, algtype):
     with self._lock:
@@ -144,21 +184,24 @@ class Tracking_algorithms():
             self.loaded_tracker = None
             print(f'nieznany typ trackera {algtype}')
             self.is_tracking_enabled = False
+
+        # nowo włączany tracker mógł mieć ślady z wcześniejszego użycia
+        if self.loaded_tracker is not None:
+            self.loaded_tracker.reset()
         print(f"ustawiono tracker: {self.loaded_tracker.__class__.__name__}"
             f"tracking enabled?: {self.is_tracking_enabled}")
 
   def reset_track_alg(self):
-    if self.loaded_tracker is not None:
-        self.loaded_tracker.reset()
-        print("zresetowano dane trackera")
-    self.loaded_tracker = None
-    self.is_tracking_enabled = False
+    with self._lock:
+        if self.loaded_tracker is not None:
+            self.loaded_tracker.reset()
+            print("zresetowano dane trackera")
+        self.loaded_tracker = None
+        self.is_tracking_enabled = False
 
   def deactivate_tracking(self):
     print("wylaczanie trackowania")
     self.reset_track_alg()
-    self.is_tracking_enabled = False
-    self.loaded_tracker = None
 
   def change_tracker(self, algtype):
     print(f"aktywny tracker: {self.loaded_tracker.__class__.__name__ }"

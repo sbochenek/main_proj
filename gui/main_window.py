@@ -107,12 +107,12 @@ class VideoWindowUI(QMainWindow):
 
         self.slider_det_park_spot, self.park_val_label = create_slider()
         self.slider_det_cars, self.cars_val_label = create_slider()
-        widget_det_park_spot = create_model_widget("modele yolo detekcji miejsc parkingowych",
+        widget_det_park_spot = create_model_widget("detekcja miejsc parkingowych",
                                                         self.model_det_park_spot,
                                                         self.slider_det_park_spot,
                                                         self.park_val_label
                                                         )
-        widget_det_cars = create_model_widget("modele yolo detekcji pojazdów",
+        widget_det_cars = create_model_widget("detekcja pojazdów i pieszych",
                                                   self.model_det_cars,
                                                   self.slider_det_cars,
                                                   self.cars_val_label
@@ -267,7 +267,7 @@ class VideoWindowUI(QMainWindow):
                 alg.value,
                 self.track_alg_list,
                 item,
-                params=get_config(alg),
+                params={k: v for k, v in get_config(alg).items() if k != "frame_rate"},
             )
             row_widget.params_changed.connect(self.tracker_params_changed.emit)
             item.setSizeHint(QSize(250, row_widget.height()))

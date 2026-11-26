@@ -1,3 +1,4 @@
+import threading
 import numpy as np
 from collections import deque
 from dataclasses import dataclass
@@ -11,33 +12,77 @@ class TrackState:
     stopped_frames: int = 0       # ile klatek stoi od momentu zatrzymania
 
 
+@dataclass
+class ValidationResult:
+    """Wynik walidacji jednego pojazdu (wygodny do ewaluacji poza GUI)."""
+    track_id: int | None
+    status: str
+    n_spots: int                  # liczba zajmowanych miejsc
+    coverage: float               # największa część auta w jednym miejscu
+
+
 class ParkingValidator:
     STATUS_OK = "Poprawne parkowanie"
     STATUS_BAD = "Niepoprawne parkowanie"
     STATUS_MOVING = "W ruchu"
     STATUS_NEW = "Nowe wykrycie"
     STATUS_MULTI = "Zajmuje wiele miejsc"
+    STATUS_UNKNOWN = "Nieokreślone"   # brak trackingu -> nie da się ocenić ruchu
+
+    DEFAULT_FPS = 30.0
 
     def __init__(
         self,
-        fps: float = 10.0,
-        overlap_threshold: float = 0.4,   # min. część auta w miejscu, żeby uznać parkowanie
+        fps: float = DEFAULT_FPS,
+        overlap_threshold: float = 0.4,      # min. część auta w miejscu, żeby uznać parkowanie
         multi_spot_threshold: float = 0.25,  # min. część auta w kolejnym miejscu, żeby uznać je za zajęte
-        spot_dedup_iou: float = 0.5,      # boxy miejsc o IoU >= tej wartości = to samo miejsce
-        movement_ratio: float = 0.10,
-        window_s: float = 1.5,
-        grace_s: float = 3.0,
-        moving_hold_s: float = 30.0,
+        spot_dedup_iou: float = 0.5,         # boxy miejsc o IoU >= tej wartości = to samo miejsce
+        movement_ratio: float = 0.10,        # przesunięcie / szerokość auta, od którego auto "jedzie"
+        window_s: float = 1.5,               # okno oceny ruchu [s]
+        grace_s: float = 3.0,                # po ilu sekundach bez detekcji usunąć stan auta
+        moving_hold_s: float = 30.0,         # jak długo po zatrzymaniu poza miejscem trzymać "W ruchu"
     ):
         self.overlap_threshold = overlap_threshold
         self.multi_spot_threshold = multi_spot_threshold
         self.spot_dedup_iou = spot_dedup_iou
         self.movement_ratio = movement_ratio
-        self.window = max(2, round(window_s * fps))
-        self.grace = round(grace_s * fps)
-        self.moving_hold = round(moving_hold_s * fps)
-        self.smooth_k = max(1, self.window // 5)
+
+        # czasy w sekundach – w klatkach przeliczane w set_fps()
+        self.window_s = window_s
+        self.grace_s = grace_s
+        self.moving_hold_s = moving_hold_s
+
+        self._lock = threading.RLock()
         self.tracks: dict[int, TrackState] = {}
+        self.fps = None
+        self.set_fps(fps)
+
+    # ---------- konfiguracja ----------
+    def set_fps(self, fps: float):
+        """Przelicza okna czasowe na klatki. Zmiana fps czyści stan (historia ma inną długość)."""
+        try:
+            fps = float(fps)
+        except (TypeError, ValueError):
+            fps = 0.0
+        if not (1.0 <= fps <= 240.0):
+            print(f"[VALIDATOR] nieprawidłowe fps={fps}, przyjęto {self.DEFAULT_FPS}")
+            fps = self.DEFAULT_FPS
+
+        with self._lock:
+            if self.fps == fps:
+                return
+            self.fps = fps
+            self.window = max(2, round(self.window_s * fps))
+            self.grace = max(1, round(self.grace_s * fps))
+            self.moving_hold = max(0, round(self.moving_hold_s * fps))
+            self.smooth_k = max(1, self.window // 5)
+            self.tracks = {}
+        print(f"[VALIDATOR] fps={fps}: okno={self.window} kl., grace={self.grace} kl., "
+              f"hold={self.moving_hold} kl.")
+
+    def reset(self):
+        with self._lock:
+            self.tracks = {}
 
     # ---------- geometria ----------
     @staticmethod
@@ -110,78 +155,81 @@ class ParkingValidator:
         return float(np.linalg.norm(end - start)) / size >= self.movement_ratio
 
     # ---------- główna logika ----------
+    def classify(self, car_detections, parking_detections, tracking_enabled) -> list[ValidationResult]:
+        """
+        Zwraca listę ValidationResult w kolejności car_detections.
+        Bez trackingu (lub bez tracker_id) status każdego auta = "Nieokreślone".
+        """
+        with self._lock:
+            if car_detections is None or len(car_detections) == 0:
+                self._age_tracks(set())
+                return []
+
+            tracker_ids = car_detections.tracker_id if tracking_enabled else None
+            active_ids = set()
+            results: list[ValidationResult] = []
+
+            for i, car_box in enumerate(car_detections.xyxy):
+                n_spots, best_cov = self._count_occupied_spots(car_box, parking_detections)
+
+                track_id = None
+                if tracker_ids is not None:
+                    raw = tracker_ids[i]
+                    if raw is not None and int(raw) != -1:
+                        track_id = int(raw)
+
+                state = None
+                if track_id is not None:
+                    active_ids.add(track_id)
+                    state = self._update_track(track_id, car_box)
+
+                status = self._decide_status(state, n_spots, best_cov)
+                results.append(ValidationResult(track_id, status, n_spots, float(best_cov)))
+
+            self._age_tracks(active_ids)
+            return results
+
     def validate(self, car_detections, parking_detections, tracking_enabled):
         """
         Zwraca (car_detections, labels) tej samej długości.
         car_detections może być None/empty -> (car_detections, [])
         """
-        if car_detections is None or len(car_detections) == 0:
-            self._age_tracks(set())
-            return car_detections, []
-
-        labels: list[str] = []
-        tracker_ids = car_detections.tracker_id
-        active_ids = set()
-
-        for i, car_box in enumerate(car_detections.xyxy):
-            n_spots, best_cov = self._count_occupied_spots(car_box, parking_detections)
-
-            track_id = None
-            if tracking_enabled and tracker_ids is not None:
-                raw = tracker_ids[i]
-                if raw is not None and int(raw) != -1:
-                    track_id = int(raw)
-
-            state = None
-            if track_id is not None:
-                active_ids.add(track_id)
-                state = self._update_track(track_id, car_box)
-
-            status = self._decide_status(state, n_spots, best_cov)
-            labels.append(f"ID {track_id}: {status}" if track_id is not None else status)
-
-        self._age_tracks(active_ids)
+        results = self.classify(car_detections, parking_detections, tracking_enabled)
+        labels = [
+            f"ID {r.track_id}: {r.status}" if r.track_id is not None else r.status
+            for r in results
+        ]
         return car_detections, labels
 
     def _decide_status(self, state: TrackState | None, n_spots: int, best_cov: float) -> str:
-        overlap = best_cov >= self.overlap_threshold
-
-        # Auto zajmuje >= 2 miejsc
-        if n_spots >= 2:
-            if state is None:
-                return self.STATUS_MULTI
-            if len(state.history) < self.window:
-                return self.STATUS_NEW                  # nie oceniaj nowych aut
-            if self._has_moved(state):
-                state.was_moving = True                 # przejazd przez miejsca to nie parkowanie
-                state.stopped_frames = 0
-                return self.STATUS_MOVING
-            state.was_moving = False
-            state.stopped_frames = 0
-            return self.STATUS_MULTI
-
-        # Auto w jednym miejscu parkingowym -> OK
-        if overlap:
-            if state is not None:
-                state.was_moving = False
-                state.stopped_frames = 0
-            return self.STATUS_OK
-
-        # Brak ID -> nie da się ocenić ruchu
+        # Reguła parkowania wymaga informacji o ruchu, a tę daje tylko tracker
         if state is None:
-            return self.STATUS_BAD
+            return self.STATUS_UNKNOWN
 
-        # Nowe wykrycie
+        # Za krótka historia, żeby ocenić ruch
         if len(state.history) < self.window:
             return self.STATUS_NEW
 
-        # Ruch
+        # Auto jedzie -> to nie jest parkowanie (niezależnie od nakładania z miejscem)
         if self._has_moved(state):
             state.was_moving = True
             state.stopped_frames = 0
             return self.STATUS_MOVING
 
-        # Stoi poza miejscem, ale wcześniej jechało -> trzymaj "W ruchu"
+        # --- auto stoi ---
+        # Zajmuje >= 2 miejsc
+        if n_spots >= 2:
+            state.was_moving = False
+            state.stopped_frames = 0
+            return self.STATUS_MULTI
+
+        # Stoi w jednym miejscu parkingowym
+        if best_cov >= self.overlap_threshold:
+            state.was_moving = False
+            state.stopped_frames = 0
+            return self.STATUS_OK
+
+        # Stoi poza miejscem, ale przed chwilą jechało (np. światła, korek) -> trzymaj "W ruchu"
         if state.was_moving and state.stopped_frames < self.moving_hold:
             state.stopped_frames += 1
             return self.STATUS_MOVING
@@ -196,6 +244,3 @@ class ParkingValidator:
             state.missed += 1
             if state.missed > self.grace:
                 del self.tracks[tid]
-
-    def reset(self):
-        self.tracks.clear()

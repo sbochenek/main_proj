@@ -16,7 +16,7 @@ models_det_dir_car = os.path.join(root, "models\\yolo_models\\car_det_models")
 #   yolo26m (COCO):            2 car, 3 motorcycle, 5 bus, 7 truck, 0 person
 #   yolov10_vehicle_detection: 0 bus, 1 car, 2 motorcycle, 4 truck, 3 pedestrian
 VEHICLE_CLASS_NAMES = {
-    "car", "truck", "bus", "motorcycle", "motorbike",
+    "car", "truck", "bus",
     "van", "vehicle", "pickup", "minivan", "suv",
 }
 PEDESTRIAN_CLASS_NAMES = {"person", "pedestrian", "people"}

@@ -27,17 +27,18 @@ def main():
     yolo_detections = YOLODetection()
     rf_detections = None #RFdetection()
     tracking = Tracking_algorithms()
-    predictions = Predictions()
+    # default_predictor=None: predykcja działa dopiero po wybraniu metody z listy w GUI
+    predictions = Predictions(default_predictor=None)
     park_validator = ParkingValidator()
     frame_processor = FrameProcessor(yolo_detections, tracking, predictions, park_validator, rf_detections)
     video = Video()
-    
+
     controller = AppController(view, video, yolo_detections, tracking, predictions, frame_processor, rf_detections)
 
     app.aboutToQuit.connect(controller.shutdown)
     view.show()
     QTimer.singleShot(50, controller.on_gui_loaded)
-    
+
     sys.exit(app.exec_())
 
 if __name__ == "__main__":

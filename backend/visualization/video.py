@@ -111,10 +111,17 @@ class Video(QThread):
     frame_ready = pyqtSignal(object)
     error_occurred = pyqtSignal(str)
 
+    # fps otwartego źródła – emitowane w wątku Video PRZED pierwszą klatką.
+    # Podłączać z Qt.DirectConnection, żeby moduły zależne od fps
+    # (walidator, trackery) były skonfigurowane, zanim dotrze pierwsza klatka.
+    source_opened = pyqtSignal(float)
+
     # (czy działa, czy wstrzymane, czy można przewijać)
     playback_state_changed = pyqtSignal(bool, bool, bool)
     # (aktualna pozycja [s], długość [s]) – tylko dla źródeł z przewijaniem
     position_changed = pyqtSignal(float, float)
+
+    DEFAULT_FPS = 25.0
 
     def __init__(self):
         super().__init__()
@@ -243,7 +250,7 @@ class Video(QThread):
             fps = self.cap.get(cv2.CAP_PROP_FPS)
             # strumienie czasem zwracają 0, NaN albo absurdalne wartości
             if not (1.0 <= fps <= 240.0):
-                fps = 25.0
+                fps = self.DEFAULT_FPS
             self.source_fps = fps
             frame_interval = 1.0 / fps
             next_frame_time = time.perf_counter()
@@ -253,9 +260,12 @@ class Video(QThread):
             self.seekable = _is_seekable_source(self.source) and self.total_frames > 0
             duration = self.total_frames / fps if self.seekable else 0.0
 
+            print(f"fps zrodla: {self.source_fps}")
+            # konfiguracja modułów zależnych od fps + czyszczenie ich stanu
+            self.source_opened.emit(float(fps))
+
             self.playback_state_changed.emit(True, False, self.seekable)
 
-            print(f"fps zrodla: {self.source_fps}")
             meas_start = time.perf_counter()
             meas_count = 0
             fail_count = 0

@@ -39,6 +39,23 @@ class FrameProcessor(QObject):
 
         self.visualization_options_changed.connect(self.set_visualization_options)
 
+    # ---------- konfiguracja i stan ----------
+    def set_fps(self, fps: float):
+        """Przekazuje fps źródła do modułów, które liczą czas w klatkach."""
+        self.park_validator.set_fps(fps)
+        self.tracking.set_frame_rate(fps)
+
+    def reset_state(self):
+        """
+        Pełne czyszczenie stanu zależnego od historii klatek:
+        trackery (ślady, ID), predykcja (filtry Kalmana), walidator (historia ruchu),
+        ślady rysowane na obrazie. Wybrane modele/algorytmy zostają.
+        """
+        self.tracking.reset()
+        self.predictions.reset()
+        self.park_validator.reset()
+        self.tracker_annotator.reset_traces()
+
     def _only_vehicles(self, detections):
         """Zostawia same pojazdy – piesi nie są brani do walidacji parkowania."""
         if detections is None or len(detections) == 0 or detections.class_id is None:
@@ -64,7 +81,7 @@ class FrameProcessor(QObject):
         parked_cars_det_validation = None
         try:
             # Detekcja pojazdow yolo (tylko pojazdy + opcjonalnie piesi – filtr w YOLODetection)
-            if self.yolo_detection.car_det_loaded:
+            if self.yolo_detection.car_det_loaded is not None:
                 results = self.yolo_detection.detect_cars(frame)
                 if results is not None:
                     car_names = results.names
@@ -85,7 +102,7 @@ class FrameProcessor(QObject):
             #         )
 
             # detekcja miejsc parkingowych YOLO
-            if self.yolo_detection.park_det_loaded:
+            if self.yolo_detection.park_det_loaded is not None:
                 results = self.yolo_detection.detect_park_slot(frame)
                 if results is not None:
                     park_names = results.names
@@ -113,12 +130,14 @@ class FrameProcessor(QObject):
             #     ]
 
             # Tracking pojazdów (i pieszych, jeśli są wykrywani)
-            if self.tracking.loaded_tracker:
+            tracking_on = self.tracking.loaded_tracker is not None
+            if tracking_on:
                 track_detections, track_labels = self.tracking.track_cars(car_detection_results, car_names, frame)
 
-            # walidacja parkowania – tylko pojazdy (piesi są odfiltrowywani)
+            # walidacja parkowania – tylko pojazdy (piesi są odfiltrowywani).
+            # Bez trackingu walidator zwraca status "Nieokreślone".
             if self.draw_validation:
-                if track_detections is not None:
+                if tracking_on and track_detections is not None:
                     parked_cars_det_validation, validation_labels = self.park_validator.validate(
                         self._only_vehicles(track_detections), park_detection_results, True)
                 else:
@@ -126,7 +145,7 @@ class FrameProcessor(QObject):
                         self._only_vehicles(car_detection_results), park_detection_results, False)
 
             #  Predykcja
-            if self.tracking.loaded_tracker and self.draw_predictions:
+            if tracking_on and self.draw_predictions:
                 pred_detections, pred_labels = self.predictions.predict(track_detections, car_names)
 
             # 4. Wizualizacja
@@ -173,6 +192,15 @@ class FrameProcessor(QObject):
             return frame
 
     def set_visualization_options(self, draw_car_detection: bool, draw_park_detection: bool, draw_tracking: bool, draw_validation: bool, draw_prediciotn: bool):
+        # Wyłączenie modułu = przerwa w historii, więc jego stan jest czyszczony,
+        # żeby po ponownym włączeniu nie łączył danych sprzed przerwy.
+        if self.draw_validation and not draw_validation:
+            self.park_validator.reset()
+        if self.draw_predictions and not draw_prediciotn:
+            self.predictions.reset()
+        if self.draw_tracking and not draw_tracking:
+            self.tracker_annotator.reset_traces()
+
         self.draw_car_detection = draw_car_detection
         self.draw_park_detection = draw_park_detection
         self.draw_tracking = draw_tracking
@@ -230,14 +258,19 @@ class ParkDetectionAnnotator(BaseAnnotator):
 
 class TrackingAnnotator(BaseAnnotator):
     """Rysuje tracking boxy + labele + ślady (trace)."""
+    TRACE_LENGTH = 40
+
     def __init__(self):
-        color = sv.Color.RED
-        self.box_annotator = sv.BoxAnnotator(color=color, thickness=2)
+        self.color = sv.Color.RED
+        self.box_annotator = sv.BoxAnnotator(color=self.color, thickness=2)
         self.label_annotator = sv.LabelAnnotator(
-            text_color=color, text_scale=0.6, text_thickness=2
+            text_color=self.color, text_scale=0.6, text_thickness=2
         )
-        self.trace_annotator = sv.TraceAnnotator(
-            color=color, thickness=2, trace_length=40
+        self.trace_annotator = self._new_trace_annotator()
+
+    def _new_trace_annotator(self):
+        return sv.TraceAnnotator(
+            color=self.color, thickness=2, trace_length=self.TRACE_LENGTH
         )
 
     def annotate(self, frame, detections, labels=None):
@@ -256,8 +289,9 @@ class TrackingAnnotator(BaseAnnotator):
         return frame
 
     def reset_traces(self):
-        if hasattr(self.trace_annotator, "reset"):
-            self.trace_annotator.reset()
+        # sv.TraceAnnotator w wielu wersjach nie ma reset(), więc tworzymy nowy.
+        # Podmiana referencji jest atomowa – bezpieczna przy wywołaniu z wątku GUI.
+        self.trace_annotator = self._new_trace_annotator()
 
 
 class ValidationAnnotator(BaseAnnotator):
@@ -270,8 +304,12 @@ class ValidationAnnotator(BaseAnnotator):
         ("niepoprawne parkowanie", (0, 0, 255)),     # czerwony (BGR)
         ("poprawne parkowanie",    (0, 200, 0)),     # zielony
         ("w ruchu",                (221, 83, 8)),    # niebieski (#0853DD w BGR)
+        ("nieokreślone",           (160, 160, 160)), # szary – brak trackingu
     )
     _DEFAULT_COLOR = (0, 215, 255)                   # żółty/bursztynowy dla reszty
+
+    # czcionki Hershey w cv2.putText nie mają polskich znaków (rysują "??")
+    _ASCII = str.maketrans("ąćęłńóśźżĄĆĘŁŃÓŚŹŻ", "acelnoszzACELNOSZZ")
 
     def __init__(self, thickness: int = 2, text_scale: float = 0.6, text_thickness: int = 2):
         self.thickness = thickness
@@ -311,6 +349,7 @@ class ValidationAnnotator(BaseAnnotator):
 
             if not label:
                 continue
+            label = label.translate(self._ASCII)
 
             (tw, th), baseline = cv2.getTextSize(label, font, self.text_scale, self.text_thickness)
             pad = 4

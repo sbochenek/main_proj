@@ -39,6 +39,14 @@ class AppController:
             Qt.DirectConnection
         )
 
+        # Video -> moduły zależne od fps.
+        # DirectConnection: wykonuje się w wątku Video, zanim wyśle pierwszą klatkę,
+        # więc walidator i trackery dostają fps (i czysty stan) przed przetwarzaniem.
+        self._video.source_opened.connect(
+            self._on_source_opened,
+            Qt.DirectConnection
+        )
+
         # Obsługa błędów
         self._video.error_occurred.connect(
             self.on_error
@@ -135,6 +143,12 @@ class AppController:
         initial_vid_size = self._view.get_video_size()
         self._video.resize_video_to_dimensions(initial_vid_size[0],initial_vid_size[1])
 
+    def _on_source_opened(self, fps: float):
+        """Wątek Video, przed pierwszą klatką: fps do modułów + czysty stan."""
+        print(f"[CONTROLLER] nowe źródło, fps = {fps}")
+        self._frame_processor.set_fps(fps)
+        self._reset_tracking_state()
+
     def handle_video_source_change(self):
         source_text = self._view.get_source_vid()
 
@@ -143,6 +157,7 @@ class AppController:
             return
 
         if self._video.change_video_source(source_text):
+            # stan czyszczony jest też w _on_source_opened (po otwarciu źródła)
             self._reset_tracking_state()
             self._view.enable_frames()
             self._video.start()
@@ -164,12 +179,12 @@ class AppController:
         if not (self._video.isRunning() and self._video.seekable):
             return
         self._video.seek(seconds)
-        # skok w czasie psuje ślady i historię trajektorii
+        # skok w czasie psuje ślady, ID trackera, historię ruchu i trajektorii
         self._reset_tracking_state()
 
     def _reset_tracking_state(self):
-        self._frame_processor.tracker_annotator.reset_traces()
-        self._prediction.reset()
+        """Pełne czyszczenie: trackery, predykcja, walidator, ślady na obrazie."""
+        self._frame_processor.reset_state()
 
 
     def handle_video_screen_reseize(self, width, heigh):
@@ -181,6 +196,9 @@ class AppController:
         print(f"[CONTROLLER] handle YOLO_MODELS change type: {model_type}, item: {item.text()}")
         model_name = item.text()
         self._yolo_models.set_active_model(model_type, model_name)
+        # inny model pojazdów = inne klasy i boxy -> stare ślady nie pasują
+        if model_type == ModelType.DET_CAR:
+            self._reset_tracking_state()
 
     def handle_pedestrians_change(self, state):
         enabled = state == Qt.Checked
@@ -207,18 +225,16 @@ class AppController:
 
     def handle_tracker_change(self, tracker_text: str):
         self._tracking.change_tracker(tracker_text)
-        self._frame_processor.tracker_annotator.reset_traces()
-        self._prediction.reset()
+        # nowe ID -> walidator i predykcja nie mogą trzymać historii starych ID
+        self._reset_tracking_state()
 
     def _on_tracker_params_changed(self, tracker_name, new_params):
         if self._tracking.update_config(tracker_name, new_params):
-            self._frame_processor.tracker_annotator.reset_traces()
-            self._prediction.reset()
+            self._reset_tracking_state()
 
     def handle_pred_change(self, pred_text):
-        self._prediction.reset()
+        # change_predictor sam czyści stan predykcji; ID trackera zostają
         self._prediction.change_predictor(pred_text)
-        self._frame_processor.tracker_annotator.reset_traces()
 
     def handle_visualization_change(self):
         self._frame_processor.visualization_options_changed.emit(
