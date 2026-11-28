@@ -1,7 +1,8 @@
 # ./app.py
 import sys
 print("[APP] Początek pliku", flush=True)
-
+import torch  # noqa: F401
+print(f"[APP] torch {torch.__version__}, CUDA: {torch.cuda.is_available()}", flush=True)
 # from inference import get_model
 # print("[APP] Inference OK", flush=True)
 

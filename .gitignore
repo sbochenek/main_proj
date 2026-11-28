@@ -1,6 +1,8 @@
 __pycache__
 .venv/
 .venv copy/
+.venv_12/
+zones
 evaluation
 recordings
 DETRACK_data_test
@@ -14,3 +16,4 @@ test_park_valid_video/
 test_park_photos/
 validate_park_det
 pokaz_programu
+zlink.txt

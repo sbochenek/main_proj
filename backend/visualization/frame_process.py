@@ -1,8 +1,11 @@
 # main_app\backend\visualization\frame_process.py
 import supervision as sv
 from PyQt5.QtCore import QObject, pyqtSignal,  pyqtSlot
-import cv2
-import numpy as np
+
+from .annotators import (
+    CarDetectionAnnotator, ParkDetectionAnnotator, ZoneAnnotator,
+    TrackingAnnotator, ValidationAnnotator, PredictionAnnotator,
+)
 
 class FrameProcessor(QObject):
     # Przetworzona klatka
@@ -25,6 +28,7 @@ class FrameProcessor(QObject):
         # self.predictions_annotator = Annotator()
         self.validation_annotator = ValidationAnnotator()
         self.prediction_annotator = PredictionAnnotator()
+        self.zone_annotator = ZoneAnnotator()
 
         self.draw_car_detection = False
         self.draw_park_detection = False
@@ -36,6 +40,10 @@ class FrameProcessor(QObject):
         self.tracking = tracking
         self.predictions = predictions
         self.park_validator = park_validator
+
+        # ostatnia klatka ze źródła BEZ adnotacji (np. do rysowania stref parkowania);
+        # podmiana referencji jest atomowa, więc można ją czytać z wątku GUI
+        self.last_frame = None
 
         self.visualization_options_changed.connect(self.set_visualization_options)
 
@@ -79,6 +87,8 @@ class FrameProcessor(QObject):
 
         validation_labels = None
         parked_cars_det_validation = None
+        if frame is not None:
+            self.last_frame = frame.copy()      # annotatory rysują po `frame`
         try:
             # Detekcja pojazdow yolo (tylko pojazdy + opcjonalnie piesi – filtr w YOLODetection)
             if self.yolo_detection.car_det_loaded is not None:
@@ -136,13 +146,14 @@ class FrameProcessor(QObject):
 
             # walidacja parkowania – tylko pojazdy (piesi są odfiltrowywani).
             # Bez trackingu walidator zwraca status "Nieokreślone".
+            # Gdy wczytano strefy z pliku, walidator używa ich zamiast detekcji miejsc.
             if self.draw_validation:
                 if tracking_on and track_detections is not None:
                     parked_cars_det_validation, validation_labels = self.park_validator.validate(
-                        self._only_vehicles(track_detections), park_detection_results, True)
+                        self._only_vehicles(track_detections), park_detection_results, True, frame.shape)
                 else:
                     parked_cars_det_validation, validation_labels = self.park_validator.validate(
-                        self._only_vehicles(car_detection_results), park_detection_results, False)
+                        self._only_vehicles(car_detection_results), park_detection_results, False, frame.shape)
 
             #  Predykcja
             if tracking_on and self.draw_predictions:
@@ -171,6 +182,10 @@ class FrameProcessor(QObject):
         validation_labels, car_dets_val):
 
         try:
+            # strefy parkowania z pliku: przy rysowaniu miejsc albo walidacji
+            if self.park_validator.has_zones and (self.draw_park_detection or self.draw_validation):
+                frame = self.zone_annotator.annotate(frame, self.park_validator.zone_polygons(frame.shape))
+
             if self.draw_park_detection:
                 frame = self.park_annotator.annotate(frame, park_detection_results, park_detection_labels)
 
@@ -206,212 +221,3 @@ class FrameProcessor(QObject):
         self.draw_tracking = draw_tracking
         self.draw_validation = draw_validation
         self.draw_predictions = draw_prediciotn
-
-
-
-
-class BaseAnnotator:
-    """Bazowy annotator – jedna odpowiedzialność: rysowanie jednego typu detekcji."""
-    def annotate(self, frame, detections, labels=None) -> np.ndarray:
-        raise NotImplementedError
-
-
-class CarDetectionAnnotator(BaseAnnotator):
-    """Rysuje detekcje samochodów (YOLO lub Roboflow) zielone boxy + label."""
-    def __init__(self):
-        color = sv.Color(r=0, g=255, b=0)
-        self.box_annotator = sv.BoxAnnotator(color=color, thickness=2)
-        self.label_annotator = sv.LabelAnnotator(
-            text_color=color, text_scale=0.6, text_thickness=2
-        )
-
-    def annotate(self, frame, detections, labels=None):
-        if detections is None or len(detections) == 0:
-            return frame
-        frame = self.box_annotator.annotate(scene=frame, detections=detections)
-        if labels is not None and len(labels) == len(detections):
-            frame = self.label_annotator.annotate(
-                scene=frame, detections=detections, labels=labels
-            )
-        return frame
-
-
-class ParkDetectionAnnotator(BaseAnnotator):
-    """Rysuje detekcje miejsc parkingowych zielone boxy + label."""
-    def __init__(self):
-        self.color = sv.Color(r=0, g=255, b=0)
-        self.box_annotator = sv.BoxAnnotator(color=self.color, thickness=2)
-        self.label_annotator = sv.LabelAnnotator(
-            text_color=self.color, text_scale=0.6, text_thickness=2
-        )
-
-    def annotate(self, frame, detections, labels=None):
-        if detections is None or len(detections) == 0:
-            return frame
-        frame = self.box_annotator.annotate(scene=frame, detections=detections)
-        if labels is not None and len(labels) == len(detections):
-            frame = self.label_annotator.annotate(
-                scene=frame, detections=detections, labels=labels
-            )
-        return frame
-
-
-class TrackingAnnotator(BaseAnnotator):
-    """Rysuje tracking boxy + labele + ślady (trace)."""
-    TRACE_LENGTH = 40
-
-    def __init__(self):
-        self.color = sv.Color.RED
-        self.box_annotator = sv.BoxAnnotator(color=self.color, thickness=2)
-        self.label_annotator = sv.LabelAnnotator(
-            text_color=self.color, text_scale=0.6, text_thickness=2
-        )
-        self.trace_annotator = self._new_trace_annotator()
-
-    def _new_trace_annotator(self):
-        return sv.TraceAnnotator(
-            color=self.color, thickness=2, trace_length=self.TRACE_LENGTH
-        )
-
-    def annotate(self, frame, detections, labels=None):
-        if detections is None or len(detections) == 0:
-            return frame
-        frame = self.box_annotator.annotate(scene=frame, detections=detections)
-        if labels is not None and len(labels) == len(detections):
-            frame = self.label_annotator.annotate(
-                scene=frame, detections=detections, labels=labels
-            )
-        # trace wymaga tracker_id; bez niego supervision rzuci błąd
-        if detections.tracker_id is not None:
-            frame = self.trace_annotator.annotate(
-                scene=frame, detections=detections
-            )
-        return frame
-
-    def reset_traces(self):
-        # sv.TraceAnnotator w wielu wersjach nie ma reset(), więc tworzymy nowy.
-        # Podmiana referencji jest atomowa – bezpieczna przy wywołaniu z wątku GUI.
-        self.trace_annotator = self._new_trace_annotator()
-
-
-class ValidationAnnotator(BaseAnnotator):
-    """Rysuje wyniki walidacji parkowania. Kolor wynika wyłącznie z tekstu etykiety."""
-
-    # Kolejność jest istotna: "Niepoprawne" musi być sprawdzone przed "Poprawne",
-    # bo "Niepoprawne parkowanie" zawiera fragment "poprawne parkowanie".
-    # Porównanie jest bez rozróżniania wielkości liter, więc wystarczy ta kolejność.
-    _LABEL_COLORS = (
-        ("niepoprawne parkowanie", (0, 0, 255)),     # czerwony (BGR)
-        ("poprawne parkowanie",    (0, 200, 0)),     # zielony
-        ("w ruchu",                (221, 83, 8)),    # niebieski (#0853DD w BGR)
-        ("nieokreślone",           (160, 160, 160)), # szary – brak trackingu
-    )
-    _DEFAULT_COLOR = (0, 215, 255)                   # żółty/bursztynowy dla reszty
-
-    # czcionki Hershey w cv2.putText nie mają polskich znaków (rysują "??")
-    _ASCII = str.maketrans("ąćęłńóśźżĄĆĘŁŃÓŚŹŻ", "acelnoszzACELNOSZZ")
-
-    def __init__(self, thickness: int = 2, text_scale: float = 0.6, text_thickness: int = 2):
-        self.thickness = thickness
-        self.text_scale = text_scale
-        self.text_thickness = text_thickness
-
-    def _color_for(self, label):
-        if not label:
-            return self._DEFAULT_COLOR
-        low = label.lower()
-        for fragment, color in self._LABEL_COLORS:
-            if fragment in low:
-                return color
-        return self._DEFAULT_COLOR
-
-    @staticmethod
-    def _text_color(bg):
-        # czarny tekst na jasnym tle, biały na ciemnym (luminancja BGR)
-        b, g, r = bg
-        return (0, 0, 0) if (0.114 * b + 0.587 * g + 0.299 * r) > 150 else (255, 255, 255)
-
-    def annotate(self, frame, detections, labels=None):
-        if detections is None or len(detections) == 0:
-            return frame
-
-        out = frame.copy()
-        h, w = out.shape[:2]
-        font = cv2.FONT_HERSHEY_SIMPLEX
-        use_labels = labels is not None and len(labels) == len(detections)
-
-        for i, box in enumerate(detections.xyxy):
-            label = labels[i] if use_labels else None
-            color = self._color_for(label)
-
-            x1, y1, x2, y2 = (int(v) for v in box)
-            cv2.rectangle(out, (x1, y1), (x2, y2), color, self.thickness)
-
-            if not label:
-                continue
-            label = label.translate(self._ASCII)
-
-            (tw, th), baseline = cv2.getTextSize(label, font, self.text_scale, self.text_thickness)
-            pad = 4
-            # etykieta nad ramką; jeśli brakuje miejsca u góry, pod górną krawędzią
-            top = y1 - th - baseline - 2 * pad
-            if top < 0:
-                top = y1
-            bottom = top + th + baseline + 2 * pad
-            right = min(x1 + tw + 2 * pad, w)
-
-            cv2.rectangle(out, (x1, top), (right, bottom), color, -1)
-            cv2.putText(
-                out, label, (x1 + pad, bottom - baseline - pad),
-                font, self.text_scale, self._text_color(color),
-                self.text_thickness, cv2.LINE_AA,
-            )
-        return out
-
-
-class PredictionAnnotator(BaseAnnotator):
-    """Rysuje tylko zielone linie przewidywanej trajektorii."""
-    def __init__(self, thickness: int = 2):
-        self.color_bgr = (0, 255, 0)   # OpenCV używa BGR: zielony
-        self.thickness = thickness
-
-    def annotate(self, frame, trajectories, detections=None, labels=None):
-        """
-        trajectories: dict {track_id: ndarray (N, 2)} z Predictions.trajectories
-        detections:   opcjonalnie sv.Detections z trackera. Gdy podane, linia
-                      zaczyna się w środku aktualnego boxa danego obiektu.
-        """
-        if not trajectories:
-            return frame
-
-        # aktualne środki obiektów (początek linii)
-        starts = {}
-        if detections is not None and detections.tracker_id is not None:
-            for box, tid in zip(detections.xyxy, detections.tracker_id):
-                starts[int(tid)] = np.array(
-                    [(box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0]
-                )
-
-        h, w = frame.shape[:2]
-        for tid, pts in trajectories.items():
-            if pts is None or len(pts) == 0:
-                continue
-            pts = np.asarray(pts, dtype=np.float32)
-            if tid in starts:
-                pts = np.vstack([starts[tid], pts])
-            if len(pts) < 2:
-                continue
-
-            # ograniczenie do obrazu, żeby cv2 nie dostał wartości spoza int32
-            pts[:, 0] = np.clip(pts[:, 0], -w, 2 * w)
-            pts[:, 1] = np.clip(pts[:, 1], -h, 2 * h)
-
-            cv2.polylines(
-                frame,
-                [pts.astype(np.int32).reshape(-1, 1, 2)],
-                isClosed=False,
-                color=self.color_bgr,
-                thickness=self.thickness,
-                lineType=cv2.LINE_AA,
-            )
-        return frame

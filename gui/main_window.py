@@ -2,8 +2,9 @@
 from PyQt5.QtWidgets import (
     QMainWindow, QApplication, QWidget, QVBoxLayout, QHBoxLayout, QFrame, QScrollArea,
     QPushButton, QLabel, QToolTip, QCheckBox, QLineEdit, QListWidgetItem, QListWidget,
-    QSizePolicy,
+    QSizePolicy, QFileDialog, QMessageBox,
 )
+import os
 
 from PyQt5.QtCore import pyqtSignal, QEvent, Qt, QPoint, QSize
 from .styles import (SCROLL_BAR_STYLE, SLIDER_STYLE, VIDEO_BUTTON_STYLE,
@@ -17,8 +18,29 @@ from PyQt5.QtGui import QImage, QPixmap, QCursor
 import cv2
 
 
+ZONE_BUTTON_STYLE = """
+    QPushButton {
+        background-color: #2b2b2b;
+        color: #ffffff;
+        border: 1px solid #55585b;
+        border-radius: 6px;
+        padding: 5px 10px;
+        font-size: 10pt;
+    }
+    QPushButton:hover { background-color: #45484a; border: 1px solid #007acc; }
+    QPushButton:pressed { background-color: #005999; }
+    QPushButton:disabled { color: #66696d; border: 1px solid #3a3c40; }
+"""
+
+
 class VideoWindowUI(QMainWindow):
     tracker_params_changed = pyqtSignal(str, dict)
+    zones_file_selected = pyqtSignal(str)       # ścieżka pliku stref parkowania
+    zones_clear_requested = pyqtSignal()
+    zones_draw_requested = pyqtSignal()         # edytor stref na ostatniej klatce
+
+    TXT_DRAW_ZONES = "Rysuj strefy na klatce…"
+    TXT_DRAWING_ZONES = "Edytor stref otwarty…"
 
     VIDEO_PLACEHOLDER = "Podaj źródło video..."
     SEEK_STEP_S = 5
@@ -42,6 +64,35 @@ class VideoWindowUI(QMainWindow):
         self.checkbox_pedestrians.setStyleSheet(CHECKBOX_STYLE)
         self.checkbox_pedestrians.setChecked(False)
         self.options_container.layout().addWidget(self.checkbox_pedestrians)
+
+        # Strefy parkowania z pliku – gdy wczytane, walidator używa ich zamiast detekcji miejsc
+        self._last_zones_dir = ""
+        self.btn_load_zones = QPushButton("Wczytaj strefy parkowania…")
+        self.btn_load_zones.setToolTip("Plik JSON z obszarami dozwolonego parkowania "
+                                       "(własny format albo LabelMe). Zastępuje detekcję miejsc.")
+        self.btn_clear_zones = QPushButton("Usuń")
+        self.btn_clear_zones.setToolTip("Wróć do obszarów z modelu detekcji miejsc")
+        self.btn_draw_zones = QPushButton(self.TXT_DRAW_ZONES)
+        self.btn_draw_zones.setToolTip("Otwiera edytor stref na ostatniej klatce nagrania. Plik trafia do "
+                                       "katalogu 'zones', a po zamknięciu edytora strefy są wczytywane.")
+        for btn in (self.btn_load_zones, self.btn_clear_zones, self.btn_draw_zones):
+            btn.setStyleSheet(ZONE_BUTTON_STYLE)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFocusPolicy(Qt.NoFocus)
+        zones_row = QHBoxLayout()
+        zones_row.setSpacing(6)
+        zones_row.addWidget(self.btn_load_zones, 1)
+        zones_row.addWidget(self.btn_clear_zones, 0)
+        self.zones_info = QLabel()
+        self.zones_info.setWordWrap(True)
+        self.zones_info.setStyleSheet("color: #b8bbbf; font-size: 9pt; background: transparent;")
+        self.options_container.layout().addLayout(zones_row)
+        self.options_container.layout().addWidget(self.btn_draw_zones)
+        self.options_container.layout().addWidget(self.zones_info)
+        self.btn_load_zones.clicked.connect(self._choose_zones_file)
+        self.btn_clear_zones.clicked.connect(self.zones_clear_requested.emit)
+        self.btn_draw_zones.clicked.connect(self.zones_draw_requested.emit)
+        self.set_zones_info(None)
 
         self.model_det_park_spot = create_widget_list()
         self.model_det_cars = create_widget_list()
@@ -107,12 +158,12 @@ class VideoWindowUI(QMainWindow):
 
         self.slider_det_park_spot, self.park_val_label = create_slider()
         self.slider_det_cars, self.cars_val_label = create_slider()
-        widget_det_park_spot = create_model_widget("detekcja miejsc parkingowych",
+        widget_det_park_spot = create_model_widget("modele yolo detekcji miejsc parkingowych",
                                                         self.model_det_park_spot,
                                                         self.slider_det_park_spot,
                                                         self.park_val_label
                                                         )
-        widget_det_cars = create_model_widget("detekcja pojazdów i pieszych",
+        widget_det_cars = create_model_widget("modele yolo detekcji pojazdów",
                                                   self.model_det_cars,
                                                   self.slider_det_cars,
                                                   self.cars_val_label
@@ -223,6 +274,33 @@ class VideoWindowUI(QMainWindow):
         elif not seekable:
             self.time_label.setText("● NA ŻYWO")
 
+    ## strefy parkowania z pliku
+    def _choose_zones_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Wczytaj strefy parkowania", self._last_zones_dir,
+            "Strefy parkowania (*.json);;Wszystkie pliki (*)")
+        if path:
+            self._last_zones_dir = os.path.dirname(path)
+            self.zones_file_selected.emit(path)
+
+    def set_zones_info(self, path, count: int = 0):
+        """path=None -> brak stref (obszary z detekcji miejsc)."""
+        if path:
+            self.zones_info.setText(f"Strefy z pliku: {os.path.basename(path)} ({count})")
+            self.zones_info.setToolTip(path)
+        else:
+            self.zones_info.setText("Obszary parkowania: detekcja miejsc (model)")
+            self.zones_info.setToolTip("")
+        self.btn_clear_zones.setEnabled(bool(path))
+
+    def set_zones_drawing(self, running: bool):
+        """Przycisk edytora nieaktywny, dopóki okno edytora jest otwarte."""
+        self.btn_draw_zones.setEnabled(not running)
+        self.btn_draw_zones.setText(self.TXT_DRAWING_ZONES if running else self.TXT_DRAW_ZONES)
+
+    def show_error(self, title: str, message: str):
+        QMessageBox.warning(self, title, message)
+
     def update_position(self, position_s: float, duration_s: float):
         self.time_label.setText(f"{_fmt_time(position_s)} / {_fmt_time(duration_s)}")
 
@@ -267,6 +345,8 @@ class VideoWindowUI(QMainWindow):
                 alg.value,
                 self.track_alg_list,
                 item,
+                # frame_rate pochodzi z fps źródła wideo (Tracking_algorithms.set_frame_rate),
+                # więc nie jest edytowalny w GUI
                 params={k: v for k, v in get_config(alg).items() if k != "frame_rate"},
             )
             row_widget.params_changed.connect(self.tracker_params_changed.emit)

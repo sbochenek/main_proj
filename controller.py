@@ -1,6 +1,18 @@
 # main_app/controller.py
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+from urllib.parse import urlparse
+
+import cv2
 from backend.detections.yolo_detection import ModelType
-from PyQt5.QtCore import QThread, Qt
+from PyQt5.QtCore import QThread, Qt, QProcess
+
+APP_DIR = Path(__file__).resolve().parent
+ZONE_EDITOR_CANDIDATES = (APP_DIR / "tools" / "zone_editor.py", APP_DIR / "zone_editor.py")
+ZONES_DIR_NAME = "zones"            # katalog na pliki stref – względem katalogu uruchomienia aplikacji
 
 class AppController:
     def __init__(self, view, video, yolo_detection, tracking, prediction ,frame_processor, rf_detections= None):
@@ -13,6 +25,7 @@ class AppController:
         self._prediction = prediction
 
         self._frame_processor = frame_processor
+        self._zone_proc = None              # proces edytora stref (QProcess), gdy otwarty
 
         self._processing_thread = QThread()
 
@@ -106,6 +119,11 @@ class AppController:
         # opcjonalna detekcja pieszych (zmienia klasy zwracane przez model)
         self._view.checkbox_pedestrians.stateChanged.connect(self.handle_pedestrians_change)
 
+        # strefy parkowania z pliku (zamiast detekcji miejsc)
+        self._view.zones_file_selected.connect(self.handle_zones_load)
+        self._view.zones_clear_requested.connect(self.handle_zones_clear)
+        self._view.zones_draw_requested.connect(self.handle_zones_draw)
+
         # slidery
         self._view.slider_det_park_spot.sliderReleased.connect(lambda: self.handle_slider_release_park_det(self._view.slider_det_park_spot.value()))
         self._view.slider_det_cars.sliderReleased.connect(lambda: self.handle_slider_release_cars_det(self._view.slider_det_cars.value()))
@@ -126,6 +144,10 @@ class AppController:
         self._video.stop()
 
     def shutdown(self):
+        # Zamknięcie edytora stref, jeśli został otwarty
+        if self._zone_proc is not None and self._zone_proc.state() != QProcess.NotRunning:
+            self._zone_proc.kill()
+            self._zone_proc.waitForFinished(2000)
         # Zatrzymanie odczytu klatek
         self._video.stop()
         # Zakończenie wątku przetwarzania
@@ -204,6 +226,94 @@ class AppController:
         enabled = state == Qt.Checked
         print(f"[CONTROLLER] detekcja pieszych: {enabled}")
         self._yolo_models.set_detect_pedestrians(enabled)
+
+    ## strefy parkowania z pliku
+    def handle_zones_load(self, path: str):
+        validator = self._frame_processor.park_validator
+        try:
+            n = validator.load_zones(path)        # pod blokadą walidatora, czyści jego historię
+        except ValueError as exc:
+            print(f"[CONTROLLER] błąd pliku stref: {exc}")
+            self._view.show_error("Strefy parkowania", f"Nie wczytano stref:\n{exc}")
+            return
+        self._view.set_zones_info(path, n)
+
+    def handle_zones_clear(self):
+        self._frame_processor.park_validator.clear_zones()
+        self._view.set_zones_info(None)
+
+    # --- edytor stref na ostatniej klatce ---
+    def _zones_file_for_source(self) -> Path:
+        """zones/<nazwa źródła>_zones.json w katalogu uruchomienia aplikacji."""
+        src = str(self._video.source or "").strip()
+        if os.path.isfile(src):
+            name = Path(src).stem
+        elif src:
+            u = urlparse(src)
+            p = Path(u.path)
+            # dla strumieni nazwa pliku to często index/playlist – dokładamy katalog i hosta
+            name = "_".join(x for x in (u.netloc, p.parent.name, p.stem) if x) or src
+        else:
+            name = "klatka"
+        name = re.sub(r"[^\w\-]+", "_", name).strip("_") or "klatka"
+        return Path(os.getcwd()) / ZONES_DIR_NAME / f"{name}_zones.json"
+
+    def handle_zones_draw(self):
+        if self._zone_proc is not None:
+            return
+        frame = self._frame_processor.last_frame
+        if frame is None:
+            self._view.show_error("Strefy parkowania", "Brak klatki – najpierw uruchom wideo.")
+            return
+        editor = next((p for p in ZONE_EDITOR_CANDIDATES if p.is_file()), None)
+        if editor is None:
+            self._view.show_error("Strefy parkowania", "Nie znaleziono zone_editor.py w:\n"
+                                  + "\n".join(str(p) for p in ZONE_EDITOR_CANDIDATES))
+            return
+
+        out = self._zones_file_for_source()
+        fd, tmp = tempfile.mkstemp(prefix="klatka_strefy_", suffix=".png")
+        os.close(fd)
+        if not cv2.imwrite(tmp, frame):
+            os.remove(tmp)
+            self._view.show_error("Strefy parkowania", "Nie udało się zapisać klatki do pliku tymczasowego.")
+            return
+
+        proc = QProcess(self._view)                                 # rodzic = okno -> nie zginie w trakcie sygnału
+        proc.setProcessChannelMode(QProcess.ForwardedChannels)     # komunikaty edytora w konsoli aplikacji
+        proc.finished.connect(lambda code, status: self._on_zone_editor_closed(proc, out, tmp, code, status))
+        proc.errorOccurred.connect(lambda err: self._on_zone_editor_error(proc, tmp, err))
+        self._zone_proc = proc
+        self._view.set_zones_drawing(True)
+        print(f"[CONTROLLER] edytor stref: {editor} -> {out}")
+        proc.start(sys.executable, [str(editor), tmp, "-o", str(out), "--autosave"])
+
+    def _zone_editor_cleanup(self, proc, tmp):
+        if self._zone_proc is proc:
+            self._zone_proc = None
+            self._view.set_zones_drawing(False)
+        proc.deleteLater()
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+    def _on_zone_editor_closed(self, proc, out: Path, tmp, code, status):
+        self._zone_editor_cleanup(proc, tmp)
+        if status != QProcess.NormalExit or code != 0:
+            self._view.show_error("Strefy parkowania", f"Edytor stref zakończył się błędem (kod {code}) – "
+                                                       "szczegóły w konsoli.")
+            return
+        if out.is_file():
+            self.handle_zones_load(str(out))
+        else:
+            print("[CONTROLLER] edytor zamknięty bez zapisanych stref")
+
+    def _on_zone_editor_error(self, proc, tmp, err):
+        if err == QProcess.FailedToStart:               # po FailedToStart nie ma sygnału finished
+            self._zone_editor_cleanup(proc, tmp)
+            self._view.show_error("Strefy parkowania", f"Nie udało się uruchomić edytora stref: "
+                                                       f"{proc.errorString()}")
 
     def handle_slider_release_park_det(self, value):
         self._yolo_models.change_park_thr(value/100)
