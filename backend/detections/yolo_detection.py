@@ -29,6 +29,8 @@ class YOLODetection():
             ModelType.DET_PARK_SPOT: None,
             ModelType.DET_CAR: None,
         }
+        self.imgsz = 640
+
         self.det_park_list = []
         self.park_det_loaded = None
         self.park_conf = 0.4
@@ -166,7 +168,7 @@ class YOLODetection():
 
     def detect_park_slot(self, frame):
         if self.park_det_loaded is not None:
-            results = self.park_det_loaded(frame, conf=self.park_conf, verbose=False)[0]
+            results = self.park_det_loaded(frame, conf=self.park_conf, verbose=False, imgsz=self.imgsz)[0]
             return results
         else:
             return None
@@ -176,7 +178,7 @@ class YOLODetection():
         classes = self._car_classes
         if model is not None:
             # classes= -> YOLO zwraca tylko pojazdy (i ewentualnie pieszych)
-            results = model(frame, conf=self.car_conf, classes=classes, verbose=False)[0]
+            results = model(frame, conf=self.car_conf, classes=classes, verbose=False, imgsz=self.imgsz)[0]
             return results
         else:
             return None

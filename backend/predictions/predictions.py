@@ -13,7 +13,18 @@ Predykcja ruchu śledzonych obiektów. Trzy metody do wyboru (lista w GUI):
         prędkość z regresji liniowej ostatnich pozycji, bez filtracji;
         punkt odniesienia dla metod z filtrem.
 
-Wszystkie metody działają w pikselach, krok czasu = 1 klatka.
+Czas: parametry podawane w SEKUNDACH (jak frame_rate w bibliotece trackers) i przeliczane
+na klatki według fps źródła (set_fps), więc dla 10, 25 czy 60 kl./s horyzont predykcji
+i pozostałe okna obejmują ten sam odcinek czasu:
+    horizon_s    = 3.0 s   – jak daleko w przyszłość sięga predykcja,
+    max_missed_s = 1.0 s   – po jakim czasie bez detekcji ślad jest usuwany,
+    cv_window_s  = 1/3 s   – okno regresji metody bez filtru.
+UKF-CTRV liczy w jednostkach fizycznych (px/s, rad/s, krok dt = 1/fps), więc także
+jego dynamika (szumy, ograniczenie skrętu, próg postoju) nie zależy od fps.
+Kalman CV (KalmanFilterXYAH z ultralytics) ma krok równy 1 klatce i stałe szumy na krok
+– jak w trackerach SORT/ByteTrack; jego horyzont jest przeliczany na klatki.
+
+Wszystkie metody działają w pikselach obrazu.
 Przerwa w detekcji (obiekt zgubiony na k klatek) jest uwzględniana:
 przy powrocie model wykonuje k kroków predykcji, zanim zostanie poprawiony pomiarem.
 """
@@ -65,16 +76,22 @@ def _safe_cholesky(P):
 # Model CTRV
 # =========================================================================== #
 # stan x = [px, py, v, theta, omega]
-#   px, py – środek boxa [px], v – szybkość [px/kl], theta – kierunek [rad],
-#   omega – prędkość kątowa [rad/kl]. Oś y obrazu rośnie w dół, więc
-#   dodatnie omega to na ekranie skręt zgodnie z ruchem wskazówek zegara.
+#   px, py – środek boxa [px], v – szybkość [px/s], theta – kierunek [rad],
+#   omega – prędkość kątowa [rad/s]. Krok modelu dt = 1/fps [s].
+#   Oś y obrazu rośnie w dół, więc dodatnie omega to na ekranie skręt
+#   zgodnie z ruchem wskazówek zegara.
+# Wartości dobrane tak, że przy 30 fps zachowanie jest identyczne jak w poprzedniej
+# wersji liczonej "na klatkę" (np. 0.03 rad/kl * 30 = 0.9 rad/s).
 CTRV_DIM = 5
-CTRV_EPS_W = 1e-4          # |omega| poniżej -> ruch prostoliniowy (granica wzoru dla omega -> 0)
-CTRV_MAX_W = 0.03          # ograniczenie |omega| [rad/kl] (~50°/s przy 30 fps) – ciasny skręt auta
-CTRV_W_STD0 = 0.005        # początkowa niepewność omega [rad/kl]
+CTRV_EPS_W = 3e-3          # |omega| poniżej [rad/s] -> ruch prostoliniowy (granica wzoru dla omega -> 0)
+CTRV_MAX_W = 0.9           # ograniczenie |omega| [rad/s] (~52°/s) – ciasny skręt auta
+CTRV_W_STD0 = 0.15         # początkowa niepewność omega [rad/s]
 CTRV_THETA_STD_MAX = np.pi / 3   # maks. niepewność kierunku; większa = punkty sigma "okrążają" koło
-CTRV_SLOW_FRAC = 0.015     # v < CTRV_SLOW_FRAC * h [px/kl] -> obiekt praktycznie stoi, kierunek nieobserwowalny
+CTRV_SLOW_FRAC = 0.45      # v < CTRV_SLOW_FRAC * h [px/s] -> obiekt praktycznie stoi, kierunek nieobserwowalny
 CTRV_START_FRAC = 0.2      # start filtru dopiero po przesunięciu o CTRV_START_FRAC * h od pierwszej pozycji
+CTRV_MOTION_WINDOW_S = 1 / 3   # okno [s] do oceny z pomiarów, czy obiekt stoi
+CTRV_ACCEL_FRAC = 9.0      # std losowego przyspieszenia = CTRV_ACCEL_FRAC * h [px/s^2]
+CTRV_STD_YAWDD = 0.9       # std losowego przyspieszenia kątowego [rad/s^2]
 
 
 def ctrv_fx(x, dt=1.0):
@@ -108,10 +125,12 @@ def ctrv_mean(sigmas, Wm):
     return x
 
 
-def ctrv_Q(h, dt=1.0, accel_frac=0.01, std_yawdd=0.001):
+def ctrv_Q(h, dt, accel_frac=CTRV_ACCEL_FRAC, std_yawdd=CTRV_STD_YAWDD):
     """
-    Szum procesu CTRV: losowe przyspieszenie liniowe (std = accel_frac * h [px/kl^2])
-    i losowe przyspieszenie kątowe (std_yawdd [rad/kl^2]).
+    Szum procesu CTRV dla kroku dt [s]: losowe przyspieszenie liniowe
+    (std = accel_frac * h [px/s^2]) i losowe przyspieszenie kątowe (std_yawdd [rad/s^2]).
+    Wzory z dt (model "discrete white noise acceleration"): przy wyższym fps szum na krok
+    maleje, więc niepewność narastająca w ciągu sekundy jest taka sama dla każdego fps.
     Skalowanie wysokością boxa h – jak w KalmanFilterXYAH (bliskie, duże obiekty
     mogą przesuwać się o więcej pikseli).
     """
@@ -257,14 +276,23 @@ class _KalmanCV:
 
 
 class _UkfCTRV:
-    """UKF z modelem CTRV. Rozmiar boxa poza filtrem (wygładzany wykładniczo)."""
+    """
+    UKF z modelem CTRV w jednostkach fizycznych (px/s, rad/s), krok dt = 1/fps.
+    Rozmiar boxa poza filtrem (wygładzany wykładniczo).
+    """
 
     SIZE_ALPHA = 0.3                                # waga nowego pomiaru rozmiaru
-    MOTION_WINDOW = 10                              # klatki do oceny, czy obiekt stoi (z pomiarów)
 
-    def __init__(self):
+    def __init__(self, fps=30.0):
         self.ukf = UnscentedKalmanFilter(CTRV_DIM, ctrv_fx, ctrv_hx,
                                          residual_x=ctrv_residual, mean_x=ctrv_mean)
+        self.set_fps(fps)
+
+    def set_fps(self, fps):
+        self.fps = float(fps)
+        self.dt = 1.0 / self.fps
+        # okno oceny postoju w klatkach (stały czas CTRV_MOTION_WINDOW_S)
+        self.motion_frames = max(2, round(CTRV_MOTION_WINDOW_S * self.fps))
 
     def init(self, trk, box):
         c, size = _center_size(box)
@@ -273,7 +301,7 @@ class _UkfCTRV:
         trk["size"] = size
         trk["x"] = np.array([c[0], c[1], 0.0, 0.0, 0.0])
         trk["P"] = None
-        trk["recent"] = deque([(trk["last_t"], c)], maxlen=self.MOTION_WINDOW + 1)
+        trk["recent"] = deque([(trk["last_t"], c)], maxlen=self.motion_frames + 1)
         trk["frozen"] = True
 
     @staticmethod
@@ -297,14 +325,14 @@ class _UkfCTRV:
         frames = max(1, trk["last_t"] + 1 - trk["first_t"])
         sp = 0.05 * h                               # std pozycji
         th_std = min(CTRV_THETA_STD_MAX, np.sqrt(2.0) * sp / dist)
-        trk["x"] = ctrv_canonical([c[0], c[1], dist / frames, np.arctan2(disp[1], disp[0]), 0.0])
+        speed = dist / (frames * self.dt)           # px/s
+        trk["x"] = ctrv_canonical([c[0], c[1], speed, np.arctan2(disp[1], disp[0]), 0.0])
         trk["P"] = np.diag([sp ** 2, sp ** 2, self._speed_std(h, frames) ** 2, th_std ** 2, CTRV_W_STD0 ** 2])
         trk["frozen"] = False
 
-    @staticmethod
-    def _speed_std(h, frames):
-        """Niepewność szybkości zmierzonej z przesunięcia na `frames` klatkach (+ zapas)."""
-        return np.sqrt(2.0) * 0.05 * h / frames + CTRV_SLOW_FRAC * h
+    def _speed_std(self, h, frames):
+        """Niepewność szybkości [px/s] zmierzonej z przesunięcia na `frames` klatkach (+ zapas)."""
+        return np.sqrt(2.0) * 0.05 * h / (frames * self.dt) + CTRV_SLOW_FRAC * h
 
     def update(self, trk, box, steps):
         c, size = _center_size(box)
@@ -314,20 +342,21 @@ class _UkfCTRV:
             self._try_start(trk, c)
             return
         h = trk["size"][1]
+        dt = self.dt
         x, P = trk["x"], trk["P"]
         theta_prev = x[3]
-        Q = ctrv_Q(h)
+        Q = ctrv_Q(h, dt)
         for _ in range(steps - 1):                  # klatki bez pomiaru
-            x, P, _ = self.ukf.predict(x, P, Q)
-        x, P, Y = self.ukf.predict(x, P, Q)
+            x, P, _ = self.ukf.predict(x, P, Q, dt)
+        x, P, Y = self.ukf.predict(x, P, Q, dt)
         x, P = self.ukf.update(x, P, Y, c, ctrv_R(h))
         x = ctrv_canonical(x)
 
-        # Czy obiekt stoi – z przesunięcia DETEKCJI w ostatnich MOTION_WINDOW klatkach,
+        # Czy obiekt stoi – z przesunięcia DETEKCJI w ostatnich ~CTRV_MOTION_WINDOW_S sekundach,
         # a nie z v filtru (przy złym kierunku filtr zaniża v i auto "nie może ruszyć").
         # Histereza: zamrożenie poniżej progu, odmrożenie dopiero powyżej 2x progu.
         disp, frames = self._measured_motion(trk)
-        speed = float(np.hypot(*disp)) / frames
+        speed = float(np.hypot(*disp)) / (frames * dt)      # px/s
         slow = CTRV_SLOW_FRAC * h
         was_frozen = trk["frozen"]
         trk["frozen"] = speed < (2 * slow if was_frozen else slow)
@@ -362,7 +391,7 @@ class _UkfCTRV:
             return path, _box_from_center(path[-1], trk["size"])
         path = []
         for _ in range(n):
-            x = ctrv_fx(x)
+            x = ctrv_fx(x, self.dt)
             path.append(x[:2].copy())
         path = np.array(path)
         return path, _box_from_center(path[-1], trk["size"])
@@ -372,6 +401,7 @@ class _ConstVelocity:
     """
     Bez filtru: prędkość = nachylenie prostej dopasowanej (MNK) do pozycji
     z ostatnich `window` klatek; start predykcji w punkcie prostej dla bieżącej klatki.
+    Okno w klatkach ustawia Predictions.set_fps (stały czas cv_window_s).
     """
 
     def __init__(self, window=10):
@@ -395,7 +425,7 @@ class _ConstVelocity:
         t = np.array([p[0] for p in pts], float) - t_now
         xy = np.array([p[1] for p in pts])
         A = np.c_[np.ones_like(t), t]
-        coef, *_ = np.linalg.lstsq(A, xy, rcond=None)   # xy = p0 + v * t
+        coef, *_ = np.linalg.lstsq(A, xy, rcond=None)   # xy = p0 + v * t  (v w px/kl)
         return coef[0], coef[1]
 
     def forecast(self, trk, n):
@@ -412,27 +442,85 @@ class Predictions:
     UKF_CTRV = "UKF – CTRV (skręt)"
     CONST_VEL = "Stała prędkość (bez filtru)"
 
-    def __init__(self, frames_to_predict: int = 30, max_missed: int = 30,
-                 predictor: str | None = None, cv_window: int = 10,
-                 default_predictor: str | None = KALMAN_CV):
+    DEFAULT_FPS = 30.0
+
+    def __init__(self, horizon_s: float = 3.0, max_missed_s: float = 1.0, cv_window_s: float = 1 / 3,
+                 fps: float = DEFAULT_FPS, predictor: str | None = None,
+                 default_predictor: str | None = KALMAN_CV,
+                 frames_to_predict: int | None = None, max_missed: int | None = None,
+                 cv_window: int | None = None):
+        """
+        horizon_s, max_missed_s, cv_window_s – czasy [s], przeliczane na klatki w set_fps().
+        frames_to_predict, max_missed, cv_window – opcjonalnie wartości w KLATKACH; gdy podane,
+            mają pierwszeństwo i nie zależą od fps (zgodność ze skryptami ewaluacji).
+        """
+        self.horizon_s = float(horizon_s)
+        self.max_missed_s = float(max_missed_s)
+        self.cv_window_s = float(cv_window_s)
+        self._fixed_frames = {"frames_to_predict": frames_to_predict,
+                              "max_missed": max_missed, "cv_window": cv_window}
+
         self.kf = KalmanFilterXYAH()
         self._methods = {
             self.KALMAN_CV: _KalmanCV(self.kf),
-            self.UKF_CTRV: _UkfCTRV(),
-            self.CONST_VEL: _ConstVelocity(cv_window),
+            self.UKF_CTRV: _UkfCTRV(fps),
+            self.CONST_VEL: _ConstVelocity(),
         }
         self.predictors = list(self._methods)         # kolejność = lista w GUI
         self.current_predictor = predictor if predictor in self._methods else None
         # metoda, gdy nic nie wybrano: Kalman CV (skrypty ewaluacji),
         # None w aplikacji -> bez wyboru na liście GUI predykcja jest wyłączona
         self.default_predictor = default_predictor if default_predictor in self._methods else None
-        self.frames_to_predict = frames_to_predict
-        self.max_missed = max_missed      # po ilu klatkach bez detekcji usunąć ślad
         self._lock = threading.RLock()    # reset() wołany z GUI, predict() z wątku przetwarzania
         self._t = 0                       # licznik klatek przekazanych do predict()
         self.tracks = {}                  # {track_id: stan metody + "last_t"}
         self.trajectories = {}            # {track_id: ndarray (N, 2)} do rysowania
+        self.fps = None
+        self.set_fps(fps)
 
+    # ---------- czas ----------
+    def set_fps(self, fps: float):
+        """
+        Przelicza czasy [s] na klatki dla fps źródła i czyści stan (historia ma inny krok).
+        Wywoływane przy otwarciu źródła (FrameProcessor.set_fps).
+        """
+        try:
+            fps = float(fps)
+        except (TypeError, ValueError):
+            fps = 0.0
+        if not (1.0 <= fps <= 240.0):
+            print(f"[PREDICTIONS] nieprawidłowe fps={fps}, przyjęto {self.DEFAULT_FPS}")
+            fps = self.DEFAULT_FPS
+
+        fixed = self._fixed_frames
+        with self._lock:
+            self.fps = fps
+            self.frames_to_predict = (int(fixed["frames_to_predict"]) if fixed["frames_to_predict"]
+                                      else max(1, round(self.horizon_s * fps)))
+            self.max_missed = (int(fixed["max_missed"]) if fixed["max_missed"]
+                               else max(1, round(self.max_missed_s * fps)))
+            self._methods[self.CONST_VEL].window = (int(fixed["cv_window"]) if fixed["cv_window"]
+                                                    else max(2, round(self.cv_window_s * fps)))
+            self._methods[self.UKF_CTRV].set_fps(fps)
+            self.tracks = {}
+            self.trajectories = {}
+            self._t = 0
+        print(f"[PREDICTIONS] fps={fps:g}: horyzont {self.frames_to_predict} kl. "
+              f"({self.frames_to_predict / fps:.2f} s), usuwanie śladu po {self.max_missed} kl., "
+              f"okno bez filtru {self._methods[self.CONST_VEL].window} kl.")
+
+    def set_horizon_s(self, seconds: float):
+        """Horyzont predykcji w sekundach (przeliczany na klatki dla bieżącego fps)."""
+        self.horizon_s = max(1e-3, float(seconds))
+        self._fixed_frames["frames_to_predict"] = None
+        self.frames_to_predict = max(1, round(self.horizon_s * self.fps))
+
+    def set_horizon(self, frames: int):
+        """Horyzont predykcji w klatkach (niezależny od fps)."""
+        self._fixed_frames["frames_to_predict"] = max(1, int(frames))
+        self.frames_to_predict = self._fixed_frames["frames_to_predict"]
+
+    # ---------- wybór metody ----------
     @property
     def active_method(self) -> str | None:
         """Metoda używana w predict(): wybrana w GUI, a gdy brak wyboru – default_predictor."""
@@ -454,14 +542,13 @@ class Predictions:
             self.trajectories = {}
             self._t = 0
 
-    def set_horizon(self, frames: int):
-        self.frames_to_predict = max(1, int(frames))
-
+    # ---------- predykcja ----------
     def predict(self, tracked, class_names, frames_ahead=None):
         """
-        tracked:     sv.Detections z tracker_id (wynik Tracking_algorithms.track_cars)
-        class_names: dict {class_id: nazwa}
-        zwraca:      (sv.Detections z pozycją za `frames_ahead` klatek, labels)
+        tracked:      sv.Detections z tracker_id (wynik Tracking_algorithms.track_cars)
+        class_names:  dict {class_id: nazwa}
+        frames_ahead: opcjonalnie horyzont w klatkach (domyślnie horizon_s przeliczony na klatki)
+        zwraca:       (sv.Detections z pozycją na końcu horyzontu, labels)
         Wywoływać raz na klatkę (także bez detekcji) – licznik klatek odmierza przerwy.
         """
         with self._lock:
@@ -519,8 +606,9 @@ class Predictions:
             tracker_id=np.array(id_list, dtype=int),
         )
         names = class_names or {}
+        horizon = f"+{n / self.fps:.1f}s"
         labels = [
-            f"ID {tid} {names.get(cid, cid)} +{n}kl"
+            f"ID {tid} {names.get(cid, cid)} {horizon}"
             for tid, cid in zip(detections.tracker_id, detections.class_id)
         ]
         return detections, labels

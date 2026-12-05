@@ -8,6 +8,100 @@ from PyQt5.QtCore import pyqtSignal, QEvent, Qt, QPoint
 
 from .styles import (QLIST_WIDGET_STYLE, SLIDER_STYLE, CHECKBOX_STYLE, OPTIONS_CONTAINER_STYLE)
 
+
+# Menu z parametrami trackera (przycisk "..."). Styl ustawiony jawnie na QMenu –
+# bez niego menu dziedziczy przezroczyste tło po wierszu listy, a na Windows
+# przezroczyste okno popup jest rysowane jako czarne.
+PARAMS_MENU_STYLE = """
+    QMenu {
+        background-color: #2b2c30;
+        border: 1px solid #55585b;
+        border-radius: 8px;
+        padding: 6px 0px;
+    }
+    QMenu::item {
+        color: #9a9da1;
+        padding: 6px 14px;
+        background: transparent;
+    }
+    QMenu::separator {
+        height: 1px;
+        background: #45484a;
+        margin: 2px 10px 4px 10px;
+    }
+    QWidget#ParamsTitle {
+        background: transparent;
+    }
+    QLabel {
+        color: #e6e6e6;
+        background: transparent;
+        font-size: 10pt;
+    }
+    QLabel#ParamsTitleLabel {
+        color: #ffffff;
+        font-size: 10pt;
+        font-weight: bold;
+    }
+    QWidget#ParamRow {
+        background: transparent;
+        border-radius: 6px;
+    }
+    QWidget#ParamRow:hover {
+        background-color: #37393b;
+    }
+    QSpinBox, QDoubleSpinBox, QLineEdit, QComboBox {
+        background-color: #37393b;
+        color: #ffffff;
+        border: 1px solid #55585b;
+        border-radius: 4px;
+        padding: 2px 6px;
+        min-height: 20px;
+        selection-background-color: #007acc;
+    }
+    QSpinBox:focus, QDoubleSpinBox:focus, QLineEdit:focus, QComboBox:focus {
+        border: 1px solid #007acc;
+    }
+    QSpinBox::up-button, QDoubleSpinBox::up-button,
+    QSpinBox::down-button, QDoubleSpinBox::down-button {
+        background-color: #45484a;
+        border: none;
+        width: 16px;
+    }
+    QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+    QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {
+        background-color: #007acc;
+    }
+    QComboBox::drop-down {
+        border: none;
+        width: 18px;
+    }
+    QComboBox QAbstractItemView {
+        background-color: #2b2c30;
+        color: #ffffff;
+        border: 1px solid #55585b;
+        selection-background-color: #007acc;
+        outline: none;
+    }
+    QCheckBox {
+        background: transparent;
+    }
+    QCheckBox::indicator {
+        width: 16px; height: 16px;
+        border-radius: 3px;
+        border: 2px solid #777777;
+        background: #37393b;
+    }
+    QCheckBox::indicator:hover {
+        border: 2px solid #007acc;
+    }
+    QCheckBox::indicator:checked {
+        background-color: #007acc;
+        border: 2px solid #007acc;
+    }
+"""
+PARAM_EDITOR_WIDTH = 110
+
+
 def create_slider():
   val_label = QLabel("40%")  # Startowa wartość
   val_label.setStyleSheet('color: white; font-weight: bold; font-size: 16')
@@ -35,7 +129,7 @@ def create_model_widget(text: str, widget_model_list: QListWidget, slider: QSlid
 
   model_layout = QVBoxLayout() # sposob ukladania elementow w kontenerze modeli
   model_widget.setLayout(model_layout)
-  model_layout.setContentsMargins(10, 8, 10, 8) 
+  model_layout.setContentsMargins(10, 8, 10, 8)
   model_layout.addSpacing(10)
   model_layout.setAlignment(Qt.AlignTop)
 
@@ -52,7 +146,7 @@ def create_model_widget(text: str, widget_model_list: QListWidget, slider: QSlid
   layout_thr.addStretch()
   layout_thr.addWidget(val_label)
   model_layout.addLayout(layout_thr)
-    
+
   model_layout.addWidget(slider)
 
   return model_widget
@@ -64,7 +158,7 @@ def create_prediction_widget(text: str, widget_model_list: QListWidget):
 
   model_layout = QVBoxLayout() # sposob ukladania elementow w kontenerze modeli
   model_widget.setLayout(model_layout)
-  model_layout.setContentsMargins(10, 8, 10, 8) 
+  model_layout.setContentsMargins(10, 8, 10, 8)
   model_layout.addSpacing(10)
   model_layout.setAlignment(Qt.AlignTop)
 
@@ -104,11 +198,14 @@ class CustomRowWidget(QWidget):
         self.params = dict(params) if params is not None else {}
 
         self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setStyleSheet("background-color: transparent;")
+        # Styl zawężony do samego wiersza (#TrackerRow). Bez selektora przezroczyste tło
+        # dziedziczyły wszystkie elementy potomne – także menu parametrów (czarne tło).
+        self.setObjectName("TrackerRow")
+        self.setStyleSheet("QWidget#TrackerRow { background-color: transparent; }")
         self.setFixedHeight(32)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 8, 10, 8) 
+        layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(0)
         self.setSizePolicy(
             QSizePolicy.Expanding,
@@ -129,6 +226,8 @@ class CustomRowWidget(QWidget):
         btn = QPushButton("...")
         btn.setFixedSize(22, 22)
         btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setToolTip("Parametry trackera")
         btn.setStyleSheet("""
                 QPushButton {
                     background-color: #3b3b3b;
@@ -156,26 +255,44 @@ class CustomRowWidget(QWidget):
     def show_popup_menu(self, button):
         """Tworzy menu z listą parametrów i polami do edycji."""
         menu = QMenu(self)
-        
+        menu.setStyleSheet(PARAMS_MENU_STYLE)
+        # zaokrąglone rogi bez czarnych narożników
+        menu.setWindowFlags(menu.windowFlags() | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+        menu.setAttribute(Qt.WA_TranslucentBackground, True)
+
+        # Nagłówek z nazwą trackera
+        title_action = QWidgetAction(menu)
+        title_widget = QWidget()
+        title_widget.setObjectName("ParamsTitle")
+        title_layout = QHBoxLayout(title_widget)
+        title_layout.setContentsMargins(14, 4, 14, 6)
+        title_label = QLabel(f"Parametry: {self.text}")
+        title_label.setObjectName("ParamsTitleLabel")
+        title_layout.addWidget(title_label)
+        title_action.setDefaultWidget(title_widget)
+        title_action.setEnabled(False)
+        menu.addAction(title_action)
+        menu.addSeparator()
+
         if not self.params:
             menu.addAction("Brak parametrów do edycji").setEnabled(False)
         else:
             for key, value in self.params.items():
                 # Tworzymy akcję, która będzie zawierać własny widget
                 action = QWidgetAction(menu)
-                
+
                 # Kontener na etykietę i pole edycyjne
                 row_widget = QWidget()
+                row_widget.setObjectName("ParamRow")
+                row_widget.setAttribute(Qt.WA_StyledBackground, True)
                 row_layout = QHBoxLayout(row_widget)
-                row_layout.setContentsMargins(10, 4, 10, 4)
-                row_layout.setSpacing(10)
-                
+                row_layout.setContentsMargins(14, 3, 14, 3)
+                row_layout.setSpacing(16)
+
                 # Etykieta z nazwą parametru
                 label = QLabel(key)
-                label.setMinimumWidth(120) # żeby ładnie wyrównać pola
-                label.setStyleSheet("color: white;")
-                row_layout.addWidget(label)
-                
+                row_layout.addWidget(label, 1)
+
                 # Pole edycyjne w zależności od typu
                 if isinstance(value, bool):
                     editor = QCheckBox()
@@ -213,29 +330,14 @@ class CustomRowWidget(QWidget):
                         lambda k=key, w=editor: self._on_param_edited(k, w.text())
                     )
 
-                # Stylizacja pól edycyjnych, żeby pasowały do ciemnego motywu
-                editor.setStyleSheet("""
-                    QSpinBox, QDoubleSpinBox, QLineEdit {
-                        background-color: #2b2b2b;
-                        color: white;
-                        border: 1px solid #555;
-                        border-radius: 4px;
-                        padding: 2px;
-                    }
-                    QCheckBox::indicator {
-                        width: 16px; height: 16px;
-                        border-radius: 3px;
-                        border: 2px solid #777;
-                        background: #2b2b2b;
-                    }
-                    QCheckBox::indicator:checked {
-                        background-color: #007acc;
-                        border: 2px solid #007acc;
-                    }
-                """)
-                
-                row_layout.addWidget(editor)
-                
+                # pola tej samej szerokości – wyrównana kolumna; checkbox bez rozciągania
+                if isinstance(editor, QCheckBox):
+                    editor.setCursor(Qt.PointingHandCursor)
+                    row_layout.addWidget(editor, 0, Qt.AlignRight | Qt.AlignVCenter)
+                else:
+                    editor.setFixedWidth(PARAM_EDITOR_WIDTH)
+                    row_layout.addWidget(editor, 0, Qt.AlignVCenter)
+
                 # Ustawiamy nasz rząd jako zawartość akcji
                 action.setDefaultWidget(row_widget)
                 menu.addAction(action)
@@ -260,8 +362,8 @@ def create_visualization_options():
     checkbox_car_detection = QCheckBox("Detekcja pojazdów", options_container)
     checkbox_park_detection = QCheckBox("Detekcja miejsc parkingowych", options_container)
     checkbox_tracking = QCheckBox("Tracking", options_container)
-    checkbox_validator = QCheckBox("walidacja parkowania", options_container)
-    checkbox_prediction = QCheckBox("predykcja ruchu", options_container)
+    checkbox_validator = QCheckBox("Walidacja parkowania", options_container)
+    checkbox_prediction = QCheckBox("Predykcja ruchu", options_container)
 
     checkbox_validator.setChecked(False)
     checkbox_car_detection.setChecked(False)

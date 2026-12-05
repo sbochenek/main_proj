@@ -1,5 +1,5 @@
 @echo off
-call .\.venv\Scripts\activate.bat
+call .\.venv_12\Scripts\activate.bat
 
 python app.py
 cmd /k

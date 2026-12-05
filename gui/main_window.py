@@ -158,12 +158,12 @@ class VideoWindowUI(QMainWindow):
 
         self.slider_det_park_spot, self.park_val_label = create_slider()
         self.slider_det_cars, self.cars_val_label = create_slider()
-        widget_det_park_spot = create_model_widget("modele yolo detekcji miejsc parkingowych",
+        widget_det_park_spot = create_model_widget("modele detekcji miejsc parkingowych",
                                                         self.model_det_park_spot,
                                                         self.slider_det_park_spot,
                                                         self.park_val_label
                                                         )
-        widget_det_cars = create_model_widget("modele yolo detekcji pojazdów",
+        widget_det_cars = create_model_widget("modele detekcji pojazdów",
                                                   self.model_det_cars,
                                                   self.slider_det_cars,
                                                   self.cars_val_label
@@ -205,7 +205,8 @@ class VideoWindowUI(QMainWindow):
         main_video_workspace_layout = QVBoxLayout()
         main_video_workspace_widget.setLayout(main_video_workspace_layout)
 
-        self.video_source_text.setPlaceholderText('podaj źródło obrazu')
+        self.video_source_text.setPlaceholderText(
+            'podaj źródło obrazu: plik wideo, numer kamery, link .m3u8 albo link YouTube (Enter)')
         self.video_source_text.setStyleSheet("background:white; color:black;")
         self.video_source_text.returnPressed.connect(self.get_source_vid)
         main_video_workspace_layout.addWidget(self.video_source_text)

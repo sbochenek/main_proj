@@ -3,9 +3,6 @@ import sys
 print("[APP] Początek pliku", flush=True)
 import torch  # noqa: F401
 print(f"[APP] torch {torch.__version__}, CUDA: {torch.cuda.is_available()}", flush=True)
-# from inference import get_model
-# print("[APP] Inference OK", flush=True)
-
 from PyQt5.QtWidgets import QApplication
 from PyQt5.QtCore import QTimer
 
@@ -15,10 +12,13 @@ from controller import AppController
 from backend.visualization.video import Video
 from backend.visualization.frame_process import FrameProcessor
 from backend.detections.yolo_detection import YOLODetection
-# from backend.detections.rf_detections import RFdetection
 from backend.tracking.tracking import Tracking_algorithms
 from backend.predictions.predictions import Predictions
 from backend.parking_validator import ParkingValidator
+
+
+MAX_SOURCE_RES = 720
+IMGSZ = 640
 
 def main():
     app = QApplication(sys.argv)
@@ -26,13 +26,14 @@ def main():
     # 1. Inicjalizacja warstw
     view = VideoWindowUI()
     yolo_detections = YOLODetection()
+    yolo_detections.imgsz = IMGSZ
     rf_detections = None #RFdetection()
     tracking = Tracking_algorithms()
-    # default_predictor=None: predykcja działa dopiero po wybraniu metody z listy w GUI
-    predictions = Predictions(default_predictor=None)
+    predictions = Predictions(default_predictor=None) # default_predictor=None: predykcja działa dopiero po wybraniu metody z listy w GUI
     park_validator = ParkingValidator()
     frame_processor = FrameProcessor(yolo_detections, tracking, predictions, park_validator, rf_detections)
     video = Video()
+    video.max_height = MAX_SOURCE_RES
 
     controller = AppController(view, video, yolo_detections, tracking, predictions, frame_processor, rf_detections)
 

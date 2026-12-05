@@ -52,6 +52,7 @@ class FrameProcessor(QObject):
         """Przekazuje fps źródła do modułów, które liczą czas w klatkach."""
         self.park_validator.set_fps(fps)
         self.tracking.set_frame_rate(fps)
+        self.predictions.set_fps(fps)
 
     def reset_state(self):
         """

@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 
 import cv2
 from backend.detections.yolo_detection import ModelType
+from backend.visualization.video import is_youtube_url, youtube_video_id
 from PyQt5.QtCore import QThread, Qt, QProcess
 
 APP_DIR = Path(__file__).resolve().parent
@@ -248,6 +249,11 @@ class AppController:
         src = str(self._video.source or "").strip()
         if os.path.isfile(src):
             name = Path(src).stem
+        elif is_youtube_url(src):
+            # każdy film / transmisja ma własny plik stref: yt_<ID filmu>
+            vid = youtube_video_id(src)
+            # link kanału bez ID filmu (np. youtube.com/@kanal/live) -> nazwa z ścieżki
+            name = f"yt_{vid}" if vid else "yt_" + (urlparse(src).path.strip("/").replace("/", "_") or "film")
         elif src:
             u = urlparse(src)
             p = Path(u.path)
