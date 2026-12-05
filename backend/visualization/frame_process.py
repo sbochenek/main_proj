@@ -102,15 +102,6 @@ class FrameProcessor(QObject):
                         for cls_id, conf in zip(car_detection_results.class_id,
                                                 car_detection_results.confidence)
                     ]
-            # Detekcja pojazdow roboflow
-            # elif self.rf_detections.car_det_loaded:
-            #     result = self.rf_detections.detect_cars(frame)
-            #     if result is not None:
-            #         car_detection_results = sv.Detections(
-            #             xyxy=result.xyxy,
-            #             confidence=result.confidence,
-            #             class_id=result.class_id
-            #         )
 
             # detekcja miejsc parkingowych YOLO
             if self.yolo_detection.park_det_loaded is not None:
@@ -123,22 +114,6 @@ class FrameProcessor(QObject):
                         for cls_id, conf in zip(park_detection_results.class_id,
                                                 park_detection_results.confidence)
                     ]
-            # detekcja miejsc parkingowych ROBOFLOW
-            # elif self.rf_detections.park_det_loaded:
-            #     result = self.rf_detections.detect_park_slot(frame)
-            #     park_detection_results = sv.Detections(
-            #             xyxy=result.xyxy,
-            #             confidence=result.confidence,
-            #             class_id=result.class_id
-            #             )
-            #     park_names = self.rf_detections.park_class_names
-            #     park_detection_labels = [
-            #         f"{park_names[cls_id]} {conf:.2f}"
-            #         for cls_id, conf in zip(
-            #             park_detection_results.class_id,
-            #             park_detection_results.confidence
-            #         )
-            #     ]
 
             # Tracking pojazdów (i pieszych, jeśli są wykrywani)
             tracking_on = self.tracking.loaded_tracker is not None
