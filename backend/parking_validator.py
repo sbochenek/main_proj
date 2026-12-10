@@ -147,7 +147,7 @@ class ParkingValidator:
     STATUS_NEW = "Nowe wykrycie"
     STATUS_UNKNOWN = "Nieokreślone"   # brak trackingu -> nie da się ocenić ruchu
 
-    DEFAULT_FPS = 30.0
+    DEFAULT_FPS = 25.0
     GRID = 24                         # siatka GRID x GRID punktów do liczenia pokrycia boxa auta
 
     def __init__(

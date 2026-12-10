@@ -29,8 +29,12 @@ Warianty (domyślnie wszystkie kombinacje):
               ORAZ dodatkowy przebieg na strefach z pliku stref sekwencji
               (*zones*.json w katalogu nagrania, narysowane w zone_editor.py).
               Sekwencje bez pliku stref są w przebiegu na strefach pomijane.
-Progi ByteTracka (track_activation_threshold, high_conf_det_threshold) = najlepsze F1
-danego modelu pojazdów (BEST_F1_CONF), dla nieznanego modelu – wartości zapasowe.
+Progi detektora pojazdów i ByteTracka (--vehicle-mode, jak --modes w eval_tracking.py):
+    app (domyślnie) – ustawienia aplikacji: detekcje od APP_DET_CONF (0,25), progi ByteTracka
+                      z tracking.py (track_activation_threshold 0,7, high_conf_det_threshold 0,6),
+    f1              – detekcje od VEHICLE_DET_CONF (0,01), oba progi ByteTracka = najlepsze F1
+                      detektora (best_f1_conf.json / BEST_F1_CONF).
+Detekcje są liczone raz z progiem 0,01 (wspólny cache), a w trybie app odcinane progiem 0,25.
 
 Liczenie (auto × klatka):
     * decyzja walidatora jest dopasowywana do auta z GT po IoU >= MATCH_IOU (Hungarian),
@@ -59,6 +63,7 @@ Uruchomienie (z katalogu main_app):
     python evaluation/eval_parking_val.py --zones-only            # tylko strefy z plików
     python evaluation/eval_parking_val.py --no-zones              # tylko modele miejsc
     python evaluation/eval_parking_val.py --zones strefy/wspolne.json   # jeden plik dla wszystkich
+    python evaluation/eval_parking_val.py --vehicle-mode f1            # progi z najlepszego F1
 
 Wymaga eval_trackers.py (albo eval_tracking.py) w tym samym katalogu – stamtąd jest
 uruchamianie detektora pojazdów i trackera, odczyt zipów i styl wykresów.
@@ -96,7 +101,10 @@ ZONES_TAG = "strefy_z_pliku"        # nazwa wariantu obszarów "strefy" w wynika
 
 # --- detekcja pojazdów + ByteTrack ---
 TRACKER = "ByteTrackTracker"
-VEHICLE_DET_CONF = 0.01             # próg detektora pojazdów (słabe detekcje idą do 2. etapu ByteTracka)
+VEHICLE_DET_CONF = 0.01             # próg detektora w trybie f1 i próg liczenia detekcji do cache
+APP_DET_CONF = 0.25                 # próg detektora w trybie app (jak APP_DET_CONF w eval_tracking.py)
+VEHICLE_MODES = ("app", "f1")
+VEHICLE_MODE_DIR = {"app": "ustawienia_aplikacji", "f1": "progi_f1"}
 VEHICLE_IMGSZ = None                # None = jak w aplikacji (rozmiar z treningu); np. 1280
 # Najlepsze F1 detektora pojazdów -> track_activation_threshold i high_conf_det_threshold
 BEST_F1_CONF = {
@@ -168,6 +176,29 @@ def load_eval_module(explicit):
             print(f"[MODUŁ] ewaluacja trackerów: {p}")
             return mod
     sys.exit("[BŁĄD] Brak eval_trackers.py / eval_tracking.py obok tego skryptu (albo --eval-module).")
+
+
+# Styl wykresów: brane z eval_trackers, a gdy go tam nie ma – wartości zapasowe
+STYLE_DEFAULTS = {
+    "CMAP": "Blues",
+    "SERIES": ["#2a6fdb", "#e8833a", "#2ca58d", "#8e5cd9", "#d6a21e", "#4bb3d3", "#9c6b4e", "#d64550"],
+    "MUTED": "#9a9a9a",
+    "INK": "#1f1f1f",
+    "INK2": "#4a4a4a",
+}
+
+
+def ensure_style(E):
+    """Uzupełnia w module eval_trackers brakujące stałe stylu (CMAP, SERIES, MUTED, INK, INK2)."""
+    missing = [k for k in STYLE_DEFAULTS if not hasattr(E, k)]
+    for k in missing:
+        setattr(E, k, STYLE_DEFAULTS[k])
+    series = list(getattr(E, "SERIES"))
+    if len(series) < 8:                                  # wykresy używają kolorów do indeksu 7
+        series += [c for c in STYLE_DEFAULTS["SERIES"] if c not in series]
+        E.SERIES = series[:max(8, len(series))]
+    if missing:
+        print(f"[STYL] brak w {E.__name__}: {missing} – użyto wartości zapasowych")
 
 
 def load_validator_module(explicit):
@@ -369,6 +400,32 @@ def find_zones_file(seq_dir: Path, spec):
     return p if p.is_file() else None
 
 
+def check_zones_file(V, path: Path):
+    """
+    Sprawdza plik stref przed ewaluacją. Zwraca (stan, opis):
+      "ok"      – plik poprawny, opis = liczba stref,
+      "empty"   – plik pusty albo bez żadnej strefy (0 bajtów, {}, {"zones": []}, [] ...),
+      "invalid" – plik uszkodzony (zły JSON, wielokąt < 3 punktów itp.), opis = komunikat błędu.
+    """
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        return "invalid", str(exc)
+    if not text.strip():
+        return "empty", "plik jest pusty"
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return "invalid", f"błędny JSON: {exc}"
+    if data in ({}, []) or (isinstance(data, dict) and not data.get("zones") and not data.get("shapes")):
+        return "empty", "plik nie zawiera żadnej strefy"
+    try:
+        n = V(fps=30.0).load_zones(path)        # ta sama walidacja co w aplikacji
+    except Exception as exc:                     # noqa: BLE001 – każdy błąd = plik nieużywalny
+        return "invalid", str(exc)
+    return ("ok", f"stref: {n}") if n else ("empty", "plik nie zawiera żadnej strefy")
+
+
 # --------------------------------------------------------------------------- #
 # Detekcja miejsc (cache)
 # --------------------------------------------------------------------------- #
@@ -551,7 +608,9 @@ def metrics_from_matrix(M):
     p = tp / (tp + fp) if tp + fp else np.nan
     r = tp / (tp + fn) if tp + fn else np.nan
     out["P_wykroczenie"], out["R_wykroczenie"] = p, r
-    out["F1_wykroczenie"] = 2 * p * r / (p + r) if np.isfinite(p) and np.isfinite(r) and p + r > 0 else np.nan
+    has_v = (tp + fn) > 0 or (tp + fp) > 0
+    out["F1_wykroczenie"] = (2 * p * r / (p + r) if np.isfinite(p) and np.isfinite(r) and p + r > 0
+                             else (0.0 if has_v else np.nan))
     dec_v = M[np.ix_(vi, range(K))].sum()                         # recall tylko wśród ocenionych
     out["R_wykroczenie_ocenione"] = float(tp / dec_v) if dec_v else np.nan
     return out
@@ -737,7 +796,15 @@ def plot_compare(E, results, key, title, path):
 
 
 # --------------------------------------------------------------------------- #
-def best_f1_for(stem):
+def best_f1_for(stem, from_json=None, E=None):
+    """Próg najlepszego F1 detektora: jak w eval_tracking (best_f1_conf.json), potem BEST_F1_CONF tutaj."""
+    if E is not None and hasattr(E, "best_f1_for"):
+        try:
+            key, val = E.best_f1_for(stem, from_json or {})
+            if val is not None:
+                return key, float(val)
+        except TypeError:                            # starsza wersja eval_tracking (inny podpis)
+            pass
     s = _norm(stem)
     for key, val in BEST_F1_CONF.items():
         if _norm(key) in s:
@@ -755,6 +822,10 @@ def parse_args():
     ap.add_argument("--zones", default="auto",
                     help=f"pliki stref dla przebiegu na strefach: 'auto' ({ZONES_GLOB} w katalogu każdej "
                          "sekwencji, domyślnie) albo ścieżka do jednego pliku dla wszystkich sekwencji")
+    ap.add_argument("--empty-zones", choices=("skip", "no-parking"), default="skip",
+                    help="pusty plik stref: 'skip' – pomiń sekwencję w przebiegu na strefach (domyślnie), "
+                         "'no-parking' – licz jako nagranie bez miejsc, na którym wolno parkować "
+                         "(każde stojące auto = niepoprawne parkowanie)")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--no-zones", action="store_true", help="bez przebiegu na strefach z pliku")
     g.add_argument("--zones-only", action="store_true", help="tylko strefy z pliku, bez modeli miejsc")
@@ -763,6 +834,11 @@ def parse_args():
     ap.add_argument("--no-gt-vehicles", action="store_true", help="pomiń wariant z pojazdami z GT")
     ap.add_argument("--no-det-vehicles", action="store_true", help="pomiń wariant z detektorem pojazdów")
     ap.add_argument("--imgsz", type=int, default=VEHICLE_IMGSZ, help="rozmiar wejścia detektora pojazdów")
+    ap.add_argument("--vehicle-mode", choices=VEHICLE_MODES, default="app",
+                    help="progi detektora pojazdów i ByteTracka: app = ustawienia aplikacji (0,25 + progi "
+                         "z tracking.py, domyślnie), f1 = detekcje od 0,01 i progi trackera z najlepszego F1")
+    ap.add_argument("--app-det-conf", type=float, default=APP_DET_CONF,
+                    help=f"próg detektora pojazdów w trybie app (domyślnie {APP_DET_CONF})")
     ap.add_argument("--fps", type=float, default=None)
     ap.add_argument("--device", default=None)
     ap.add_argument("--no-cache", action="store_true")
@@ -803,6 +879,7 @@ def main():
     global STATUS_MAP, REASON_LABEL
     args = parse_args()
     E = load_eval_module(args.eval_module)
+    ensure_style(E)
     import supervision as sv
     from ultralytics import YOLO
     V = load_validator_module(args.validator_py).ParkingValidator
@@ -814,7 +891,8 @@ def main():
     print(f"[DATA] {len(seqs_found)} sekwencji z GT parkowania: {[d.name for d, _ in seqs_found]}")
 
     # --- obszary parkowania: modele miejsc + przebieg na strefach z plików ---
-    zones_by_seq = {}
+    zones_by_seq = {}                    # sekwencja -> plik stref (None = pusty plik, tryb no-parking)
+    zones_skipped = {}                   # sekwencja -> powód pominięcia w przebiegu na strefach
     if not args.no_zones:
         if not hasattr(V, "load_zones"):
             sys.exit("[BŁĄD] Ten parking_validator.py nie obsługuje stref z pliku (brak load_zones).")
@@ -822,11 +900,24 @@ def main():
             zf = find_zones_file(d, args.zones)
             if zf is None:
                 print(f"[STREFY] {d.name}: brak pliku stref – sekwencja pominięta w przebiegu na strefach")
-            else:
+                zones_skipped[d.name] = "brak pliku stref"
+                continue
+            state, info = check_zones_file(V, zf)
+            if state == "ok":
                 zones_by_seq[d.name] = zf
-                print(f"[STREFY] {d.name}: {zf.name}")
+                print(f"[STREFY] {d.name}: {zf.name} ({info})")
+            elif state == "empty" and args.empty_zones == "no-parking":
+                zones_by_seq[d.name] = None                # brak obszarów: każde stojące auto = niepoprawne
+                print(f"[STREFY] {d.name}: {zf.name} jest pusty ({info}) – liczę jako nagranie bez miejsc "
+                      f"parkingowych (--empty-zones no-parking)")
+            else:
+                why = f"pusty plik stref ({info})" if state == "empty" else f"uszkodzony plik stref: {info}"
+                zones_skipped[d.name] = f"{zf.name}: {why}"
+                print(f"[STREFY] UWAGA {d.name}: {zf.name} – {why} – sekwencja pominięta w przebiegu na strefach"
+                      + (" (użyj --empty-zones no-parking, jeśli na nagraniu nie ma miejsc parkingowych)"
+                         if state == "empty" else ""))
         if args.zones_only and not zones_by_seq:
-            sys.exit("[BŁĄD] --zones-only, ale żadna sekwencja nie ma pliku stref.")
+            sys.exit("[BŁĄD] --zones-only, ale żadna sekwencja nie ma poprawnego pliku stref.")
     park_models = []
     if not args.zones_only:
         park_dir = models_dir(args.park_models_dir, "models/yolo_models/park_det_models")
@@ -868,28 +959,40 @@ def main():
 
     # --- pojazdy: GT albo detektor + ByteTrack ---
     tracking_mod = E.load_tracking_module(args.tracking_py) if car_models else None
+    from_json = {}
+    if car_models and hasattr(E, "load_best_f1_json") and hasattr(E, "BEST_F1_JSON"):
+        from_json = E.load_best_f1_json(E.BEST_F1_JSON)   # te same progi co ewaluacja śledzenia
     results = []
     for vsrc in vehicle_sources:
-        vname = "GT" if vsrc == "GT" else vsrc.stem
+        vname = "GT" if vsrc == "GT" else f"{vsrc.stem}_{VEHICLE_MODE_DIR[args.vehicle_mode]}"
         veh_by = {}
         thr_info = None
         if vsrc == "GT":
             for s in seqs:
                 veh_by[s["seq"].name] = s["gt_veh"]
         else:
-            margs = SimpleNamespace(det_conf=VEHICLE_DET_CONF, imgsz=args.imgsz, device=args.device,
-                                    no_cache=args.no_cache)
+            # cache_conf: próg, z jakim eval_tracking liczy detekcje do cache (ten sam plik cache)
+            margs = SimpleNamespace(det_conf=VEHICLE_DET_CONF, cache_conf=VEHICLE_DET_CONF, imgsz=args.imgsz,
+                                    device=args.device, no_cache=args.no_cache, pedestrians=False)
             model, class_names, trk_groups, classes, det_tag = E.prepare_model(margs, vsrc, ["vehicle"])
-            key, f1 = best_f1_for(vsrc.stem)
-            act, high = (f1, f1) if f1 is not None else (TRACK_ACTIVATION_THRESHOLD, HIGH_CONF_DET_THRESHOLD)
-            thr_info = {"best_f1_key": key, "track_activation_threshold": act, "high_conf_det_threshold": high}
-            print(f"[PROGI] {vsrc.name}: " + (f"best F1 '{key}' = {f1:g}" if f1 is not None else
-                                                "brak w BEST_F1_CONF – wartości zapasowe")
-                  + f" -> track_activation_threshold = {act}, high_conf_det_threshold = {high}")
             tracking = tracking_mod.Tracking_algorithms()
-            if not tracking.update_config(TRACKER, {"track_activation_threshold": act,
-                                                    "high_conf_det_threshold": high}):
-                sys.exit(f"[BŁĄD] {TRACKER} odrzucił progi")
+            if args.vehicle_mode == "f1":
+                key, f1 = best_f1_for(vsrc.stem, from_json, E)
+                act, high = (f1, f1) if f1 is not None else (TRACK_ACTIVATION_THRESHOLD, HIGH_CONF_DET_THRESHOLD)
+                det_conf = VEHICLE_DET_CONF
+                if not tracking.update_config(TRACKER, {"track_activation_threshold": act,
+                                                        "high_conf_det_threshold": high}):
+                    sys.exit(f"[BŁĄD] {TRACKER} odrzucił progi")
+                src = (f"best F1 '{key}' = {f1:g}" if f1 is not None else "brak progu F1 – wartości zapasowe")
+            else:                                          # ustawienia aplikacji: progi z tracking.py
+                key, det_conf = None, args.app_det_conf
+                cfg = tracking.get_config(tracking.trackers(TRACKER))
+                act, high = cfg.get("track_activation_threshold"), cfg.get("high_conf_det_threshold")
+                src = "ustawienia aplikacji (progi trackera z tracking.py)"
+            thr_info = {"mode": args.vehicle_mode, "best_f1_key": key, "vehicle_det_conf": det_conf,
+                        "track_activation_threshold": act, "high_conf_det_threshold": high}
+            print(f"[PROGI] {vsrc.name}: {src} -> detekcje od {det_conf:g}, "
+                  f"track_activation_threshold = {act}, high_conf_det_threshold = {high}")
             for s in seqs:
                 sq = s["seq"]
                 det = E.detect_sequence(model, sq, classes, margs, cache_dir / f"{sq.name}__veh_{det_tag}.npz")
@@ -898,6 +1001,8 @@ def main():
                     margs.no_cache = True
                     det = E.detect_sequence(model, sq, classes, margs, cache_dir / f"{sq.name}__veh_{det_tag}.npz")
                     margs.no_cache = args.no_cache
+                keep = det[2] >= det_conf - 1e-9                  # odcięcie progiem detektora trybu
+                det = tuple(a[keep] for a in det)
                 dbf = E.split_by_frame(det[0], det[1], det[2], det[3], n_frames=sq.n_frames)
                 trk = E.run_tracker(tracking, TRACKER, sq, dbf, class_names, sq.fps, sv)
                 vm = np.array([trk_groups.get(int(c)) == "vehicle" for c in trk["cls"]], dtype=bool)
@@ -933,8 +1038,10 @@ def main():
                        first_decision_per_seq={sq: first_decision_stats([g for g in logs if g["seq"] == sq])
                                                for sq in per_seq},
                        thresholds=thr_info, seq_names=[s["seq"].name for s in used],
-                       zones={s["seq"].name: str(zones_by_seq[s["seq"].name]) for s in used}
-                       if kind == "zones" else None)
+                       zones={s["seq"].name: (str(zones_by_seq[s["seq"].name]) if zones_by_seq[s["seq"].name]
+                                              else "pusty plik stref – brak obszarów parkowania")
+                              for s in used} if kind == "zones" else None,
+                       zones_skipped=dict(zones_skipped) if kind == "zones" else None)
             results.append(res)
             m, fd = res["metrics"], res["first_decision"]
             print(f"[WALIDATOR] {name} ({len(used)} sekw.): macro-F1 {_fmt(m['macro_F1'])}, "
@@ -1004,9 +1111,10 @@ def save_result(E, res, out_root):
             "areas": "zones" if res["kind"] == "zones" else "model",
             "spots_model": None if res["kind"] == "zones" else res["spots"],
             "zones_files": res.get("zones"),
+            "zones_skipped_sequences": res.get("zones_skipped"),
             "tracker": None if res["vehicles"] == "GT" else TRACKER,
             "tracker_thresholds": res["thresholds"],
-            "vehicle_det_conf": None if res["vehicles"] == "GT" else VEHICLE_DET_CONF,
+            "vehicle_det_conf": None if res["vehicles"] == "GT" else (res["thresholds"] or {}).get("vehicle_det_conf"),
             "park_det_conf": None if res["kind"] == "zones" else PARK_DET_CONF,
             "match_iou": MATCH_IOU, "boundary_tol_s": BOUNDARY_TOL_S, "stitch_gap": STITCH_GAP,
             "classes": [CLASS_LABEL[c] for c in CLASSES],
